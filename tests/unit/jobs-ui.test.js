@@ -3252,3 +3252,79 @@ test('the Jobs Back up now button starts a persistent service, not browser resti
     });
 });
 
+
+// --- follow-up: early-failure feedback and poll ordering ----------------
+
+test('Back up now refuses a job whose repository is missing, before systemd', async () => {
+    const calls = [];
+    // No 'nas' repo on disk, so the job points at a repository that is gone.
+    const world = baseWorld({
+        jobs: { nightly: sampleJob() },
+        repos: {},
+        schedule: { runNow: async (id) => { calls.push(id); } }
+    });
+    await withStubs(world, async () => {
+        const c = Jobs.hangarJobsUi();
+        await c.reload();
+        await c.runNow(c.jobs[0]);
+        assert.deepEqual(calls, [], 'a run must not be handed to systemd with no usable repo');
+        assert.ok(c.failure, 'a missing repository must surface a failure');
+        assert.equal(c.failure.title, 'Repository not usable');
+    });
+});
+
+test('a failed unit with a stale success state is shown as a failed last run', () => {
+    const c = Jobs.hangarJobsUi();
+    const failedUnit = { service: { active: false, failed: true } };
+    // hangar-run died before writing state (bad repo/secret/pre-hook), so the
+    // stored result is the previous success. The failed unit must win.
+    assert.deepEqual(c.lastResult({ id: 'n', state: { status: 'ok' }, unit: failedUnit }),
+        { tone: 'failed', text: 'Last run failed' });
+    assert.equal(c.dotClass({ id: 'n', state: { status: 'ok' }, unit: failedUnit }), 'failed');
+    // Never run, same failed unit: still a failed last run.
+    assert.equal(c.lastResult({ id: 'n', state: null, unit: failedUnit }).text, 'Last run failed');
+    // A real recorded failure keeps its specific message, not the generic one.
+    assert.equal(c.lastResult({ id: 'n', state: { status: 'failed', kind: 'REPO_LOCKED' }, unit: failedUnit }).tone,
+        'failed');
+    assert.match(c.lastResult({ id: 'n', state: { status: 'failed', kind: 'REPO_LOCKED' }, unit: failedUnit }).text,
+        /locked/i);
+    // prune-failed wrote a result and exits non-zero; its own label stands.
+    assert.equal(c.lastResult({ id: 'n', state: { status: 'prune-failed' }, unit: failedUnit }).text,
+        'Backed up, but thinning failed');
+    // A clean, inactive unit never rewrites a stored success.
+    assert.equal(c.lastResult({ id: 'n', state: { status: 'ok' },
+        unit: { service: { active: false, failed: false } } }).text, 'Succeeded');
+    // A running job is reported by isRunning, not here.
+    assert.equal(c.lastResult({ id: 'n', state: { status: 'ok' },
+        unit: { service: { active: true } } }).text, 'Succeeded');
+});
+
+test('a slow progress poll cannot overwrite a newer one', async () => {
+    let journalCall = 0;
+    let release;
+    const pending = new Promise((res) => { release = res; });
+    const line = (pct) => '<6>' + JSON.stringify({ msg: 'progress', percent: pct });
+    const cockpit = {
+        spawn: (argv) => {
+            if (argv[0] === 'systemctl') return Promise.resolve('a'.repeat(32));
+            if (argv[0] === 'journalctl') {
+                journalCall += 1;
+                // The first (older) poll blocks on the journal; the second returns
+                // at once with fresher progress.
+                return journalCall === 1 ? pending : Promise.resolve(line(80));
+            }
+            return Promise.resolve('');
+        }
+    };
+    await withStubs({ HangarSchedule: scheduleStub({}), cockpit: cockpit }, async () => {
+        const c = Jobs.hangarJobsUi();
+        c.jobs = [{ id: 'nightly', unit: { service: { active: true } } }];
+        const older = c.refreshLive();   // seq 1, blocks on the journal read
+        const newer = c.refreshLive();   // seq 2, resolves immediately at 80%
+        await newer;
+        assert.equal(c.live.percent, 80, 'the newer poll should be showing');
+        release(line(20));               // the older poll finally returns 20%
+        await older;
+        assert.equal(c.live.percent, 80, 'a stale poll must not overwrite fresher progress');
+    });
+});

@@ -1320,6 +1320,10 @@
             unreadable: [],
             run: null,
             live: null,
+            // Bumped on every refreshLive(); a poll only commits its result if it
+            // is still the latest, so a slow journal read cannot overwrite the
+            // progress reported by a poll that started after it.
+            _liveSeq: 0,
 
             async init() {
                 this.watchRepos();
@@ -1395,6 +1399,11 @@
             // This only reads status: the backup runs in a systemd unit and is
             // never connected to, or cancelled by, the Cockpit browser session.
             async refreshLive() {
+                // The interval poller does not await reload(), so two refreshLive()
+                // calls can be in flight at once and their journal reads can finish
+                // out of order. A sequence token lets a poll abandon its result the
+                // moment a newer poll has started.
+                const seq = ++this._liveSeq;
                 const current = (this.jobs || []).find((r) =>
                     r && r.unit && r.unit.service && r.unit.service.active);
                 if (!current) {
@@ -1433,9 +1442,11 @@
                         status.label = progress.label;
                         break;
                     }
-                    // Never let a late response from an older poll hide progress
-                    // from another backup that has since started.
-                    if ((this.jobs || []).some((r) => r.id === current.id &&
+                    // Commit only if this is still the latest poll and the job it
+                    // measured is still running — so neither a newer poll nor a
+                    // backup that has since started is overwritten by stale data.
+                    if (seq === this._liveSeq && (this.jobs || []).some((r) =>
+                        r.id === current.id &&
                         r.unit && r.unit.service && r.unit.service.active))
                         this.live = Object.assign({}, status);
                 } catch (_e) {
@@ -1589,7 +1600,21 @@
                 }
             },
 
-            lastResult(row) { return lastResultLabel(row && row.state); },
+            lastResult(row) {
+                const label = lastResultLabel(row && row.state);
+                // A run that dies before hangar-run can write its result — a missing
+                // repository, a bad secret, a failing pre-hook — leaves the stored
+                // state untouched, so the table would otherwise keep showing the
+                // previous success. systemd still marks the unit failed on any
+                // non-zero exit, so a failed, finished unit whose stored state is not
+                // itself a failure means the most recent attempt failed unrecorded.
+                if (!this.isRunning(row)) {
+                    const svc = row && row.unit && row.unit.service;
+                    if (svc && svc.failed && label.tone !== 'failed' && label.tone !== 'partial')
+                        return { tone: 'failed', text: 'Last run failed' };
+                }
+                return label;
+            },
 
             lastRunTime(row) {
                 const finished = row && row.state && num(row.state.finished);
@@ -1619,7 +1644,7 @@
 
             dotClass(row) {
                 if (this.isRunning(row)) return 'running';
-                return lastResultLabel(row && row.state).tone;
+                return this.lastResult(row).tone;
             },
 
             remediationLabel: remediationLabel,
@@ -1793,9 +1818,29 @@
             // it correctly: the volume mount points are only knowable by asking the
             // runtime as the owning user, and the pause/freeze around the copy has
             // to be unwound in a try/finally that survives this page being closed.
+            // A job pointing at a missing or unreadable repository cannot back up.
+            // Caught here, in the browser, so the operator sees it immediately —
+            // otherwise the run is handed to systemd, hangar-run dies before it can
+            // write a result, and the only sign is a failed unit in the journal.
+            _unusableRepo(j) {
+                const repo = this.repos.filter((r) => r && r.id === j.repo)[0];
+                if (repo && !repo.unreadable) return null;
+                return {
+                    jobId: j.id, repoId: j.repo, op: 'backup',
+                    title: 'Repository not usable',
+                    message: repo
+                        ? 'The definition of repository "' + str(j.repo) + '" could not be read.'
+                        : 'The job points at repository "' + str(j.repo) + '", which no longer exists.',
+                    remediation: null,
+                    error: null
+                };
+            },
+
             async startViaUnit(job) {
                 const Schedule = M('HangarSchedule');
                 const j = isObj(job) ? job : {};
+                const badRepo = this._unusableRepo(j);
+                if (badRepo) { this.failure = badRepo; return; }
                 this.failure = null;
                 this.partial = null;
                 this.working = true;
@@ -1821,18 +1866,8 @@
                 if (!runsInBrowser(j)) return this.startViaUnit(j);
 
                 const repo = this.repos.filter((r) => r && r.id === j.repo)[0];
-                if (!repo || repo.unreadable) {
-                    this.failure = {
-                        jobId: j.id, repoId: j.repo, op: 'backup',
-                        title: 'Repository not usable',
-                        message: repo
-                            ? 'The definition of repository "' + str(j.repo) + '" could not be read.'
-                            : 'The job points at repository "' + str(j.repo) + '", which no longer exists.',
-                        remediation: null,
-                        error: null
-                    };
-                    return;
-                }
+                const badRepo = this._unusableRepo(j);
+                if (badRepo) { this.failure = badRepo; return; }
 
                 this.failure = null;
                 this.partial = null;
