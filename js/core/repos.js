@@ -138,7 +138,12 @@
         case 'gs':
             return joinTwo('gs', str(repo.bucket), repo.prefix);
         case 'rclone':
-            return joinTwo('rclone', str(repo.remote), repo.prefix);
+            // Unlike b2/azure/gs, the colon after the remote is REQUIRED even with
+            // no prefix: restic hands everything after "rclone:" to rclone, and
+            // rclone reads a bare "name" as a LOCAL folder ("./name") — only
+            // "name:" is the remote. So the root of a remote is "rclone:name:",
+            // never "rclone:name".
+            return 'rclone:' + str(repo.remote) + ':' + str(repo.prefix);
         }
         return '';   // unreachable: kind was checked above
     }

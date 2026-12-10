@@ -246,7 +246,7 @@ const ROUND_TRIP_URLS = [
     'azure:backups:db01',
     'gs:hangar-gs:a/b',
     'rclone:gdrive:backups/db01',
-    'rclone:gdrive'
+    'rclone:gdrive:'
 ];
 
 ROUND_TRIP_URLS.forEach((url) => {
@@ -821,14 +821,24 @@ test('buildUrl coerces numeric and boolean fields rather than throwing', () => {
     assert.equal(Repos.buildUrl({ kind: 'gs', bucket: 'b', prefix: false }), 'gs:b:false');
 });
 
-test('buildUrl omits an absent prefix for every two-segment backend', () => {
-    [['b2', 'bucket'], ['azure', 'container'], ['gs', 'bucket'], ['rclone', 'remote']].forEach((pair) => {
+test('buildUrl omits an absent prefix for b2/azure/gs (but not rclone)', () => {
+    [['b2', 'bucket'], ['azure', 'container'], ['gs', 'bucket']].forEach((pair) => {
         const repo = { kind: pair[0] };
         repo[pair[1]] = 'name';
         assert.equal(Repos.buildUrl(repo), pair[0] + ':name');
         assert.equal(Repos.buildUrl(Object.assign({ prefix: '' }, repo)), pair[0] + ':name');
         assert.equal(Repos.buildUrl(Object.assign({ prefix: null }, repo)), pair[0] + ':name');
     });
+});
+
+test('buildUrl keeps the colon after an rclone remote even with no prefix', () => {
+    // restic passes everything after "rclone:" to rclone, which treats a bare
+    // "name" as a LOCAL folder; only "name:" is the remote. So the root of a
+    // remote is "rclone:name:", never "rclone:name" (which backs up to ./name).
+    assert.equal(Repos.buildUrl({ kind: 'rclone', remote: 'name' }), 'rclone:name:');
+    assert.equal(Repos.buildUrl({ kind: 'rclone', remote: 'name', prefix: '' }), 'rclone:name:');
+    assert.equal(Repos.buildUrl({ kind: 'rclone', remote: 'name', prefix: null }), 'rclone:name:');
+    assert.equal(Repos.buildUrl({ kind: 'rclone', remote: 'name', prefix: 'db01' }), 'rclone:name:db01');
 });
 
 test('buildUrl s3 omits the prefix separator when there is no prefix', () => {

@@ -526,8 +526,10 @@ test('the created remote round-trips through Repos.buildUrl and Repos.parseUrl',
         assert.equal(Repos.buildUrl(back), url, 'parseUrl did not reverse buildUrl');
 
         // A repository at the root of the remote is the other shape the UI allows.
+        // The trailing colon is REQUIRED: "rclone:name" with no colon makes rclone
+        // treat "name" as a local folder, not the remote.
         const bare = Repos.buildUrl({ kind: 'rclone', remote: remote });
-        assert.equal(bare, `rclone:${remote}`);
+        assert.equal(bare, `rclone:${remote}:`);
         assert.deepEqual(Repos.parseUrl(bare), { kind: 'rclone', remote: remote });
 
         assert.deepEqual(Repos.validate({ id: 'live', kind: 'rclone', remote: remote }), [],

@@ -342,7 +342,11 @@ def repo_url(repo):
     if kind == "gs":
         return _join_two("gs", repo["bucket"], repo.get("prefix"))
     if kind == "rclone":
-        return _join_two("rclone", repo["remote"], repo.get("prefix"))
+        # Unlike b2/azure/gs, the colon after the remote is REQUIRED even with no
+        # prefix: restic hands everything after "rclone:" to rclone, and rclone
+        # reads a bare "name" as a LOCAL folder ("./name") — only "name:" is the
+        # remote. The root of a remote is "rclone:name:", never "rclone:name".
+        return "rclone:%s:%s" % (repo["remote"], repo.get("prefix") or "")
     die(1, "unknown repository kind", kind=kind)
 
 
