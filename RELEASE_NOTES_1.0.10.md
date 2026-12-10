@@ -1,0 +1,3 @@
+# Hangar v1.0.10
+
+- **Fixed: rclone backups could be written to the local disk instead of the cloud.** An rclone repository set up without a "Path inside the destination" was handed to restic as `rclone:<remote>` rather than `rclone:<remote>:`, and rclone read the bare name as a local folder — so backups landed in a directory like `/<remote>` on the server, and connection checks failed with rclone's "refers to a local folder" notice. The repository address is now built correctly whether or not a path is set. **If you have an rclone repository with no path, update to this release; your existing repository definition starts working without any change.** Check for a stray local folder named after your remote (for example `/mega-nz`) left behind by the earlier behaviour.
