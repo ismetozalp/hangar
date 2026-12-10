@@ -128,17 +128,24 @@
             },
 
             async init() {
+                // The startup gate (html.hangar-loading) hides the whole page until
+                // the theme is resolved and Alpine has hydrated. It MUST come down
+                // even if this prelude throws — a missing HangarConfig, say — or the
+                // failure leaves a permanently blank, body-hidden page with no error.
                 try {
-                    this.settings = await root.HangarConfig.readGlobal();
-                } catch (e) {
-                    // A missing/unreadable global config is not fatal — defaults are
-                    // sufficient to render the UI and let the user fix things.
-                    this.settings = root.HangarConfig.mergeGlobal({});
+                    const Config = root.HangarConfig;
+                    try {
+                        this.settings = Config ? await Config.readGlobal() : null;
+                    } catch (e) {
+                        // A missing/unreadable global config is not fatal — defaults are
+                        // sufficient to render the UI and let the user fix things.
+                        this.settings = Config ? Config.mergeGlobal({}) : null;
+                    }
+                    this.applyTheme();
+                    this._watchSystemTheme();
+                } finally {
+                    this._revealAfterTheme();
                 }
-
-                this.applyTheme();
-                this._watchSystemTheme();
-                this._revealAfterTheme();
                 // A theme picked on the Settings screen must repaint the whole page,
                 // not just that tab, so the change comes back here as an event.
                 root.addEventListener('hangar:theme', (ev) => {

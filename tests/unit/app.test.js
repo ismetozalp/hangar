@@ -328,3 +328,40 @@ test('explicit Cockpit light/dark preference overrides the OS in system mode', (
         }
     }
 });
+
+test('init lifts the startup gate even when HangarConfig is unavailable', async () => {
+    const saved = {
+        document: globalThis.document,
+        matchMedia: globalThis.matchMedia,
+        HangarThemes: globalThis.HangarThemes,
+        HangarConfig: globalThis.HangarConfig,
+        addEventListener: globalThis.addEventListener
+    };
+    const removed = [];
+    globalThis.document = { documentElement: {
+        setAttribute: () => {},
+        classList: { remove: (c) => removed.push(c) }
+    } };
+    globalThis.matchMedia = () => ({ matches: false, addEventListener: () => {}, addListener: () => {} });
+    globalThis.HangarThemes = { DEFAULT_THEME: 'system', resolve: () => ({ attr: 'light' }) };
+    // The whole point: the config module failed to load. The old code threw in the
+    // catch block (HangarConfig.mergeGlobal on undefined) before revealing, leaving
+    // a permanently hidden page.
+    delete globalThis.HangarConfig;
+    globalThis.addEventListener = () => {};
+    try {
+        const app = App.hangarApp();
+        app.$nextTick = (cb) => cb();
+        app.checkAdminAccess = async () => {};
+        app.refreshMissing = async () => {};
+        await app.init();
+        assert.deepEqual(removed, ['hangar-loading'],
+            'the loading gate must be removed even without HangarConfig');
+        assert.equal(app.settings, null);
+    } finally {
+        for (const [key, value] of Object.entries(saved)) {
+            if (value === undefined) delete globalThis[key];
+            else globalThis[key] = value;
+        }
+    }
+});

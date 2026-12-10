@@ -1,0 +1,235 @@
+diff --git a/css/hangar.css b/css/hangar.css
+index 590bfa3..75f6b75 100644
+--- a/css/hangar.css
++++ b/css/hangar.css
+@@ -19,6 +19,10 @@
+     --hangar-idle: var(--bs-secondary-color, #6c757d);
+ }
+ 
++/* x-cloak must be defined in CSS; the attribute alone does not hide anything.
++   The document-level gate in index.html remains until async theme loading ends. */
++[x-cloak] { display: none !important; }
++
+ body {
+     margin: 0;
+     font-size: 0.9rem;
+diff --git a/index.html b/index.html
+index 0213a6b..c6ca06c 100644
+--- a/index.html
++++ b/index.html
+@@ -1,9 +1,25 @@
+ <!DOCTYPE html>
+-<html>
++<html lang="en" class="hangar-loading">
+ <head>
+     <meta charset="utf-8">
+     <title>Hangar</title>
+     <meta name="viewport" content="width=device-width, initial-scale=1">
++    <!-- Critical startup paint: even a cold cache must not expose Alpine's raw
++         markup or flash Bootstrap's light background in a dark Cockpit shell. -->
++    <style>
++        html { background-color: var(--bs-body-bg, #fff); }
++        html[data-bs-theme="dark"] { background-color: var(--bs-body-bg, #212529); }
++        html.hangar-loading body { visibility: hidden; }
++    </style>
++    <script id="hangar-initial-theme">
++    (function () {
++        var shellTheme = null;
++        try { shellTheme = localStorage.getItem('shell:style'); } catch (_e) {}
++        var dark = shellTheme === 'dark' || (shellTheme !== 'light' &&
++            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
++        document.documentElement.setAttribute('data-bs-theme', dark ? 'dark' : 'light');
++    })();
++    </script>
+     <link rel="stylesheet" href="css/bootstrap.min.css">
+     <link rel="stylesheet" href="css/themes.css">
+     <link rel="stylesheet" href="css/hangar.css">
+diff --git a/js/app.js b/js/app.js
+index e3db5a6..48641e3 100644
+--- a/js/app.js
++++ b/js/app.js
+@@ -72,17 +72,42 @@
+             },
+ 
+             // --- theming ------------------------------------------------------
+-            // Applied before anything else renders, so the page never flashes the
+-            // default palette and then repaint into the chosen one.
++            // Match Cockpit's own explicit appearance preference before falling
++            // back to OS color scheme. index.html uses the same rule on first paint.
++            _prefersDark() {
++                let dark = !!(root.matchMedia &&
++                    root.matchMedia('(prefers-color-scheme: dark)').matches);
++                try {
++                    const shellTheme = root.localStorage && root.localStorage.getItem('shell:style');
++                    if (shellTheme === 'dark') dark = true;
++                    else if (shellTheme === 'light') dark = false;
++                } catch (_e) { /* unavailable storage: OS preference is sufficient */ }
++                return dark;
++            },
++
++            // Applied while the startup gate is still hiding the interface.
+             applyTheme(id) {
+                 const T = root.HangarThemes;
+                 if (!T || !root.document || !root.document.documentElement) return;
+                 const chosen = id !== undefined ? id
+                     : ((this.settings && this.settings.theme) || T.DEFAULT_THEME);
+-                const prefersDark = !!(root.matchMedia &&
+-                    root.matchMedia('(prefers-color-scheme: dark)').matches);
+                 root.document.documentElement.setAttribute(
+-                    'data-bs-theme', T.resolve(chosen, prefersDark).attr);
++                    'data-bs-theme', T.resolve(chosen, this._prefersDark()).attr);
++            },
++
++            // Only reveal after Alpine has bound x-show/x-text and removed
++            // x-cloak. Do not wait for network, privilege or update checks.
++            _revealAfterTheme() {
++                const reveal = () => {
++                    if (root.document && root.document.documentElement)
++                        root.document.documentElement.classList.remove('hangar-loading');
++                };
++                if (typeof this.$nextTick === 'function') this.$nextTick(reveal);
++                else if (root.Alpine && typeof root.Alpine.nextTick === 'function')
++                    root.Alpine.nextTick(reveal);
++                else if (typeof root.requestAnimationFrame === 'function')
++                    root.requestAnimationFrame(reveal);
++                else reveal();
+             },
+ 
+             // 'system' has to keep tracking the OS after load, or a user who
+@@ -113,6 +138,7 @@
+ 
+                 this.applyTheme();
+                 this._watchSystemTheme();
++                this._revealAfterTheme();
+                 // A theme picked on the Settings screen must repaint the whole page,
+                 // not just that tab, so the change comes back here as an event.
+                 root.addEventListener('hangar:theme', (ev) => {
+@@ -120,6 +146,11 @@
+                     if (this.settings) this.settings.theme = id;
+                     this.applyTheme(id);
+                 });
++                root.addEventListener('storage', (ev) => {
++                    if (ev && ev.key === 'shell:style' &&
++                        (!this.settings || this.settings.theme === 'system'))
++                        this.applyTheme();
++                });
+ 
+                 await this.checkAdminAccess();
+                 await this.refreshMissing();
+diff --git a/js/boot.js b/js/boot.js
+index 60af93a..43e644d 100644
+--- a/js/boot.js
++++ b/js/boot.js
+@@ -48,5 +48,15 @@
+         return loadScript('js/alpine.min.js');
+     }).catch(function (e) {
+         console.error('[hangar] Alpine failed to start:', e);
++        // No raw Alpine markup on failure either: leave the shell hidden but
++        // display a clear error over the already-themed page background.
++        var shell = document.querySelector('.hangar-shell');
++        if (shell) shell.style.display = 'none';
++        var error = document.createElement('div');
++        error.setAttribute('role', 'alert');
++        error.className = 'alert alert-danger m-3';
++        error.textContent = 'Hangar could not load its interface. Reload Cockpit or check the browser console.';
++        document.body.appendChild(error);
++        document.documentElement.classList.remove('hangar-loading');
+     });
+ })();
+diff --git a/tests/unit/app.test.js b/tests/unit/app.test.js
+index 7450251..ef3d81f 100644
+--- a/tests/unit/app.test.js
++++ b/tests/unit/app.test.js
+@@ -239,3 +239,92 @@ test('values are compared as strings, the way a select holds them', () => {
+     assert.equal(App.selectNeedsSync('30', 30, ['30', '60']), false);
+     assert.equal(App.selectNeedsSync('60', 30, ['30', '60']), true);
+ });
++
++
++// --- startup paint: theme + hydration gate --------------------------------
++test('the first paint uses a theme bootstrap before external stylesheets', () => {
++    const fs = require('node:fs');
++    const html = fs.readFileSync(__dirname + '/../../index.html', 'utf8');
++    const css = fs.readFileSync(__dirname + '/../../css/hangar.css', 'utf8');
++    assert.match(html, /<html[^>]*class="hangar-loading"/);
++    assert.match(html, /html\.hangar-loading body\s*\{\s*visibility:\s*hidden/);
++    assert.match(css, /\[x-cloak\]\s*\{\s*display:\s*none\s*!important/);
++    const match = html.match(/<script id="hangar-initial-theme">([\s\S]*?)<\/script>/);
++    assert.ok(match, 'initial theme script is missing');
++    assert.ok(html.indexOf('hangar-initial-theme') < html.indexOf('css/bootstrap.min.css'),
++        'theme must be resolved before the CSS can first paint');
++    const run = new Function('window', 'localStorage', 'document', match[1]);
++    for (const [preference, osDark, expected] of [
++        ['dark', false, 'dark'], ['light', true, 'light'],
++        ['auto', true, 'dark'], ['auto', false, 'light']
++    ]) {
++        let attr = null;
++        run({ matchMedia: () => ({ matches: osDark }) },
++            { getItem: () => preference },
++            { documentElement: { setAttribute: (_k, v) => { attr = v; } } });
++        assert.equal(attr, expected);
++    }
++    let fallback = null;
++    run({ matchMedia: () => ({ matches: true }) },
++        { getItem: () => { throw new Error('blocked'); } },
++        { documentElement: { setAttribute: (_k, v) => { fallback = v; } } });
++    assert.equal(fallback, 'dark', 'blocked storage should fall back to OS dark mode');
++});
++
++test('the loading gate is removed only after Alpine has updated its bindings', () => {
++    const savedDocument = globalThis.document;
++    const removed = [];
++    globalThis.document = {
++        documentElement: { classList: { remove: (c) => removed.push(c) } }
++    };
++    try {
++        const app = App.hangarApp();
++        let nextTick = null;
++        app.$nextTick = (callback) => { nextTick = callback; };
++        app._revealAfterTheme();
++        assert.deepEqual(removed, [], 'interface was shown before Alpine nextTick');
++        assert.equal(typeof nextTick, 'function');
++        nextTick();
++        assert.deepEqual(removed, ['hangar-loading']);
++    } finally {
++        if (savedDocument === undefined) delete globalThis.document;
++        else globalThis.document = savedDocument;
++    }
++});
++
++test('explicit Cockpit light/dark preference overrides the OS in system mode', () => {
++    const saved = {
++        document: globalThis.document,
++        localStorage: globalThis.localStorage,
++        matchMedia: globalThis.matchMedia,
++        HangarThemes: globalThis.HangarThemes
++    };
++    const applied = [];
++    globalThis.document = { documentElement: {
++        setAttribute: (_key, value) => applied.push(value)
++    } };
++    globalThis.matchMedia = () => ({ matches: false });
++    globalThis.HangarThemes = {
++        DEFAULT_THEME: 'system',
++        resolve: (id, dark) => ({ attr: id === 'system' ? (dark ? 'dark' : 'light') : id })
++    };
++    try {
++        const app = App.hangarApp();
++        app.settings = { theme: 'system' };
++        globalThis.localStorage = { getItem: () => 'dark' };
++        app.applyTheme();
++        assert.equal(applied.at(-1), 'dark');
++        globalThis.localStorage = { getItem: () => 'light' };
++        globalThis.matchMedia = () => ({ matches: true });
++        app.applyTheme();
++        assert.equal(applied.at(-1), 'light');
++        app.applyTheme('dracula');
++        assert.equal(applied.at(-1), 'dracula',
++            'Hangar custom themes must retain precedence over the shell');
++    } finally {
++        for (const [key, value] of Object.entries(saved)) {
++            if (value === undefined) delete globalThis[key];
++            else globalThis[key] = value;
++        }
++    }
++});
