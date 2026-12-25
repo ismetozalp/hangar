@@ -1039,3 +1039,33 @@ test('an unblocked run never unlocks anything', async () => {
             'nothing was blocked, so nothing is unlocked');
     });
 });
+
+// ---- stopping restic -----------------------------------------------------
+
+const PLAIN_JOB = { id: 'vols', repo: 'main',
+    sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
+
+test('a stopped run lets restic remove its lock', async () => {
+    const stub = `#!/bin/sh
+echo "restic $*" >> "$HANGAR_TEST_CMD_LOG"
+trap 'echo unlocked >> "$HANGAR_TEST_CMD_LOG"; kill $child; exit 130' TERM
+sleep 60 & child=$!
+wait
+`;
+    await withStubHost(PLAIN_JOB, { restic: stub }, async (host) => {
+        assert.equal((await runAndSignal(host, 'SIGTERM')).code, 2);
+        assert.equal(host.commands().at(-1), 'unlocked');
+    });
+});
+
+test('a restic that ignores the signal is killed', async () => {
+    const stub = `#!/bin/sh
+trap '' TERM
+echo "restic $*" >> "$HANGAR_TEST_CMD_LOG"
+exec sleep 60
+`;
+    await withStubHost(PLAIN_JOB, { restic: stub }, async (host) => {
+        host.env.HANGAR_RESTIC_STOP_WAIT = '0.2';
+        assert.equal((await runAndSignal(host, 'SIGTERM')).code, 2);
+    });
+});
