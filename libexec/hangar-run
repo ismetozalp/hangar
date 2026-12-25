@@ -1613,6 +1613,28 @@ def forget_with_lock_retry(argv, env, repo_id=None):
         time.sleep(PRUNE_LOCK_WAIT)
 
 
+# How long restic may take to remove its lock before it is killed.
+RESTIC_STOP_WAIT = float(os.environ.get("HANGAR_RESTIC_STOP_WAIT", "60"))
+
+
+def stop_restic(proc):
+    """End restic without leaving its lock in the repository.
+
+    A killed restic cannot remove its lock, and the next prune then waits for a
+    process that is gone. On SIGTERM restic removes the lock and exits.
+    """
+    proc.terminate()
+    try:
+        # Drains the pipes: restic must not block on a full one while it stops.
+        proc.communicate(timeout=RESTIC_STOP_WAIT)
+    except subprocess.TimeoutExpired:
+        log("warning", "restic did not stop and is killed", seconds=RESTIC_STOP_WAIT)
+        proc.kill()
+        proc.wait()
+    except ValueError:
+        proc.wait()
+
+
 def stream_restic(argv, env, label):
     """Run restic, folding its JSON-lines stream into a final summary.
 
@@ -1685,8 +1707,7 @@ def stream_restic(argv, env, label):
         # not outlive us: the post steps are about to start the containers again,
         # and a backup still reading their volumes while they restart is worse than
         # either outcome on its own.
-        proc.kill()
-        proc.wait()
+        stop_restic(proc)
         raise
 
     stderr_text = proc.stderr.read() or ""
