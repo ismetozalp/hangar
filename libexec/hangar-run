@@ -15,6 +15,7 @@
 #   2  backup failed
 #   3  retention/prune failed after a successful backup
 #   4  a hook failed
+# 130  the run was stopped by a signal
 #
 # NOTE on restic exit 3: the snapshot IS written; some files could not be read.
 # Reporting that as a unit failure trains users to ignore real failures, so the unit
@@ -27,6 +28,7 @@
 # and a journal warning naming the shortfall instead.
 
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -1399,6 +1401,15 @@ def build_plan(job, repo):
     return plan
 
 
+class HookFailed(Exception):
+    """A shell hook of the job did not exit with 0."""
+
+    def __init__(self, name, code):
+        super().__init__("hook %s failed" % name)
+        self.name = name
+        self.code = code
+
+
 def run_hook(name, command, env):
     if not command:
         return
@@ -1408,7 +1419,7 @@ def run_hook(name, command, env):
     # /etc, so writing it already requires root.
     res = subprocess.run(command, shell=True, env=env)
     if res.returncode != 0:
-        die(4, "hook failed", hook=name, exit_code=res.returncode)
+        raise HookFailed(name, res.returncode)
 
 
 def run_step(st, env):
@@ -2014,10 +2025,34 @@ def run_size_guard(guard, env, repo_id=None):
     return record
 
 
+# The snapshot of the job is complete, whatever happened afterwards.
+COMPLETE_STATES = ("ok", "prune-failed", "size-limit-exceeded")
+
+
+def repository_identity(repo_id, url):
+    """Which repository a run wrote to, without its URL, which can hold a password."""
+    return "%s:%s" % (repo_id, hashlib.sha256(url.encode("utf-8")).hexdigest())
+
+
+def read_previous(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            previous = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return previous if isinstance(previous, dict) else {}
+
+
 def write_state(job_id, record):
     try:
         os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
         path = os.path.join(STATE_DIR, "%s.json" % job_id)
+        # A failed run must not hide when the last complete one was.
+        if record.get("status") in COMPLETE_STATES:
+            record["last_complete"] = {
+                key: record.get(key) for key in ("finished", "snapshot", "repository")}
+        else:
+            record["last_complete"] = read_previous(path).get("last_complete")
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(record, fh, sort_keys=True, indent=2)
@@ -2029,6 +2064,35 @@ def write_state(job_id, record):
 
 
 def main(argv):
+    """Run the job and turn a hook failure or a signal into a recorded result."""
+    run = {}
+    try:
+        return run_job(argv, run)
+    except HookFailed as e:
+        # After the backup the snapshot exists, so this is not a failed backup.
+        # It is not a clean run either: the hook may have reported missing data.
+        record = run.get("record")
+        if record is None:
+            record = dict(run["failure"], status="failed", kind="HOOK_FAILED")
+        else:
+            record["status"] = "hook-failed"
+        record.update(hook=e.name, hook_exit_code=e.code, finished=time.time())
+        write_state(run["job"], record)
+        die(4, "hook failed", hook=e.name, exit_code=e.code)
+    except Interrupted as e:
+        record = run.get("record")
+        if record is None:
+            record = dict(run["failure"], status="failed", kind="CANCELLED")
+        elif run.get("post"):
+            record.update(status="hook-failed", hook="post")
+        else:
+            record.update(status="prune-failed", prune_kind="CANCELLED")
+        record.update(exit_code=EXIT_CANCELLED, finished=time.time())
+        write_state(run["job"], record)
+        die(EXIT_CANCELLED, "backup was interrupted", signal=e.signum, kind="CANCELLED")
+
+
+def run_job(argv, run):
     if len(argv) < 2:
         die(1, "usage: hangar-run <job-id> [--print-plan]")
     job_id = argv[1]
@@ -2066,12 +2130,17 @@ def main(argv):
     env.update(plan["env"])
 
     started = time.time()
+    repository = repository_identity(repo_id, repo_url(repo))
+    run["job"] = job_id
+    run["failure"] = {"job": job_id, "started": started, "repository": repository}
     hooks = job.get("hooks") or {}
-    run_hook("pre", hooks.get("pre"), env)
 
     # Installed here rather than at import: --print-plan must stay a pure dry run,
     # and nothing before this point has changed the state of a container or a VM.
+    # Before the pre hook: a dump can take long, and a run stopped then must be
+    # recorded as stopped.
     install_signal_handlers()
+    run_hook("pre", hooks.get("pre"), env)
 
     # try/finally, not sequence: whether the pre steps fail, the backup fails or
     # restic is killed outright, the containers still have to be started again
@@ -2094,14 +2163,16 @@ def main(argv):
 
     if code not in (0, EXIT_READ_ERRORS):
         write_state(job_id, {
-            "job": job_id, "status": "failed", "kind": kind,
+            "job": job_id, "status": "failed", "kind": kind, "repository": repository,
             "started": started, "finished": time.time(), "exit_code": code,
             "post_failures": post_failures,
         })
         if interrupted is not None:
             # Said as what it was. "backup failed" for a run an operator stopped
             # is the kind of wrong report that teaches people to ignore the log.
-            die(2, "backup was interrupted", exit_code=code, kind=kind,
+            # A status of its own: the unit of the host does not count a run that
+            # an operator, or the lock of the host, stopped as a failure.
+            die(EXIT_CANCELLED, "backup was interrupted", exit_code=code, kind=kind,
                 signal=interrupted.signum, post_failures=post_failures)
         if kind == "AUTH_EXPIRED":
             # The state file above is what the UI reads in the morning, and it
@@ -2119,7 +2190,7 @@ def main(argv):
             error_count=len(errors))
 
     record = {
-        "job": job_id, "status": status, "kind": kind,
+        "job": job_id, "status": status, "kind": kind, "repository": repository,
         "started": started, "finished": time.time(), "exit_code": code,
         "snapshot": (summary or {}).get("snapshot_id"),
         "files_new": (summary or {}).get("files_new"),
@@ -2128,6 +2199,7 @@ def main(argv):
         "unreadable": len(errors),
         "post_failures": post_failures,
     }
+    run["record"] = record
 
     if plan["forget"]:
         fcode, _fsummary, _ferrors, fstderr = forget_with_lock_retry(plan["forget"], env, repo_id)
@@ -2138,8 +2210,9 @@ def main(argv):
             # was. The prune's own kind is recorded beside it: an authorisation
             # that lapsed between the two calls is still worth a button.
             record["prune_kind"] = classify_run(fcode, fstderr)
-            write_state(job_id, record)
+            run["post"] = True
             run_hook("post", hooks.get("post"), env)
+            write_state(job_id, record)
             die(3, "retention/prune failed after a successful backup", exit_code=fcode)
 
     # After the retention forget, deliberately: retention is the policy the user
@@ -2158,8 +2231,9 @@ def main(argv):
             # `unreadable`, while the shortfall has no other field the UI reads.
             record["status"] = "size-limit-exceeded"
 
-    write_state(job_id, record)
+    run["post"] = True
     run_hook("post", hooks.get("post"), env)
+    write_state(job_id, record)
     if post_failures:
         # The snapshot is written and recorded, so this is not a backup failure —
         # but a container that did not come back up must not be reported as a
