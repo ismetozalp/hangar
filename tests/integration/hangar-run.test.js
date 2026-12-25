@@ -416,7 +416,7 @@ test('a container stopped for the backup is started again when the run is killed
 
             // Reported as what it was, and by exiting rather than by dying.
             assert.equal(result.signal, null, 'the helper was killed instead of unwinding');
-            assert.equal(result.code, 2);
+            assert.equal(result.code, 130);
             assert.match(result.stderr, /backup was interrupted/);
             assert.match(result.stderr, /"kind": "CANCELLED"/);
 
@@ -436,7 +436,7 @@ test('the same holds for SIGINT, which is what a hand-run helper gets', async ()
             assert.ok(host.commands().includes('podman start postgres'),
                 'Ctrl-C left the container stopped');
             assert.equal(result.signal, null);
-            assert.equal(result.code, 2);
+            assert.equal(result.code, 130);
         });
 });
 
@@ -1037,5 +1037,60 @@ test('an unblocked run never unlocks anything', async () => {
         runStub(host, job.id);
         assert.ok(!host.commands().some((c) => / unlock/.test(c)),
             'nothing was blocked, so nothing is unlocked');
+    });
+});
+
+// ---- hooks and interruptions leave a record ------------------------------
+
+const HOOK_JOB = (hooks) => ({ id: 'vols', repo: 'main', hooks,
+    sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] });
+
+function runToEnd(host) {
+    return require('node:child_process').spawnSync('python3', [HELPER, 'vols'], { env: host.env, encoding: 'utf8' });
+}
+
+test('a pre hook that fails is recorded and stops the backup', async () => {
+    await withStubHost(HOOK_JOB({ pre: 'exit 7' }), { restic: RESTIC_STUB_OK }, async (host) => {
+        assert.equal(runToEnd(host).status, 4);
+        assert.deepEqual(host.commands(), []);
+        const state = host.state();
+        assert.equal(state.status, 'failed');
+        assert.equal(state.kind, 'HOOK_FAILED');
+        assert.equal(state.hook, 'pre');
+        assert.equal(state.hook_exit_code, 7);
+    });
+});
+
+test('a post hook that fails is recorded beside the snapshot', async () => {
+    await withStubHost(HOOK_JOB({ post: 'exit 7' }), { restic: RESTIC_STUB_OK }, async (host) => {
+        assert.equal(runToEnd(host).status, 4);
+        const state = host.state();
+        assert.equal(state.status, 'hook-failed');
+        assert.equal(state.snapshot, 'deadbeef');
+        assert.equal(state.last_complete, null);
+    });
+});
+
+test('the last complete backup and its repository survive a later failure', async () => {
+    const flag = '[ ! -e "$HANGAR_CONF_DIR/broken" ]';
+    await withStubHost(HOOK_JOB({ pre: flag }), { restic: RESTIC_STUB_OK }, async (host) => {
+        assert.equal(runToEnd(host).status, 0);
+        const good = host.state();
+        assert.match(good.repository, /^main:[0-9a-f]{64}$/);
+        assert.deepEqual(good.last_complete,
+            { finished: good.finished, snapshot: 'deadbeef', repository: good.repository });
+        fs.writeFileSync(path.join(host.dir, 'broken'), '');
+        assert.equal(runToEnd(host).status, 4);
+        assert.deepEqual(host.state().last_complete, good.last_complete);
+    });
+});
+
+test('a run stopped during its pre hook is recorded as cancelled', async () => {
+    const pre = 'echo "restic is not reached" >> "$HANGAR_TEST_CMD_LOG"; exec sleep 60';
+    await withStubHost(HOOK_JOB({ pre }), { restic: RESTIC_STUB_OK }, async (host) => {
+        const result = await runAndSignal(host, 'SIGTERM');
+        assert.equal(result.code, 130);
+        assert.equal(host.state().kind, 'CANCELLED');
+        assert.equal(host.commands().length, 1);
     });
 });

@@ -89,6 +89,7 @@
         NETWORK: 'The repository could not be reached.',
         AUTH_EXPIRED: 'The cloud destination\'s sign-in has expired.',
         CANCELLED: 'The last run was cancelled.',
+        HOOK_FAILED: 'The command before the backup failed, so nothing was backed up.',
         UNKNOWN: 'The backup did not complete.'
     };
 
@@ -388,6 +389,11 @@
             // warning about old snapshots piling up, not a lost backup.
             return out(STATUS.PARTIAL, 'Backed up, retention failed',
                 'The snapshot was written, but removing old snapshots failed.', 'retry');
+
+        case 'hook-failed':
+            return out(STATUS.PARTIAL, 'Backed up, but incomplete',
+                'The snapshot was written, but the command after the backup reported a problem. ' +
+                'The journal of the job names it.', 'retry');
 
         case 'failed':
             if (s.kind === 'CANCELLED')
