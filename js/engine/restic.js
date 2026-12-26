@@ -570,7 +570,10 @@
         // escape every error path they have.
         let proc;
         try {
-            proc = cockpit.spawn(argv, { superuser: 'require', err: 'message' });
+            // Backend credentials travel here and never on argv.
+            const spawnOpts = { superuser: 'require', err: 'message' };
+            if (Array.isArray(o.environ) && o.environ.length) spawnOpts.environ = o.environ;
+            proc = cockpit.spawn(argv, spawnOpts);
         } catch (e) {
             return Promise.reject(Errors.create(KIND.GENERIC, 'Could not start restic', { op: op, argv: argv, cause: str(e && e.message) }));
         }

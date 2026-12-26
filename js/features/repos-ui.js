@@ -243,7 +243,14 @@
         const form = blankForm(kind);
         form.id = str(r.id);
         form.label = str(r.label);
-        fieldsFor(kind).forEach(function (f) { form[f.name] = str(r[f.name]); });
+        // Credentials written by hand as environment names show up in their fields,
+        // so an edit saves them instead of dropping them.
+        const envNames = Repos.ENV_FIELDS[kind] || {};
+        const env = Repos.envFor(r);
+        fieldsFor(kind).forEach(function (f) {
+            const name = envNames[f.name];
+            form[f.name] = name ? str(env[name]) : str(r[f.name]);
+        });
         // str(), like every other field: minSnapshots is stored as a number, and
         // x-model on a number produces a form that misbehaves in ways nobody can
         // see. It becomes a number again in formStateToRepo.
@@ -284,6 +291,23 @@
         if (floor !== null) repo.minSnapshots = floor;
 
         return repo;
+    }
+
+    // The form has no field for some credentials, AWS_SESSION_TOKEN for example.
+    // Those are carried over an edit. The ones it does have a field for are not:
+    // the field holds them now, and clearing it has to mean what it says. After a
+    // change of backend the old credentials mean nothing and are left behind.
+    function keepExtraCredentials(before, after) {
+        const old = before && before.credentials;
+        if (!old || typeof old !== 'object' || Array.isArray(old) || before.kind !== after.kind)
+            return after;
+        const map = Repos.ENV_FIELDS[str(after.kind)] || {};
+        const shown = Object.keys(map).map(function (f) { return map[f]; });
+        const kept = {};
+        Object.keys(old).forEach(function (name) {
+            if (shown.indexOf(name) < 0) kept[name] = old[name];
+        });
+        return Object.keys(kept).length ? Object.assign({}, after, { credentials: kept }) : after;
     }
 
     // What the user typed, read back to them. This echo is the entire reason the
@@ -617,10 +641,10 @@
     }
 
     function resticOptions(repo) {
-        return {
+        return Object.assign({
             repoUrl: Repos.buildUrl(repo),
             passwordFile: Secrets.keyPath(repo && repo.id)
-        };
+        }, Repos.spawnEnv(repo));
     }
 
     // ------------------------------------------------------------- impure I/O
@@ -646,7 +670,9 @@
         }
         if (!hasCockpit()) return Promise.reject(noCockpit(op));
         try {
-            return Promise.resolve(cockpit.spawn(argv, { superuser: 'require', err: 'message' }))
+            const spawnOpts = { superuser: 'require', err: 'message' };
+            if (opts && opts.environ) spawnOpts.environ = opts.environ;
+            return Promise.resolve(cockpit.spawn(argv, spawnOpts))
                 .catch(function (ex) {
                     throw Restic.classifyExit(ex && ex.exit_status, (ex && (ex.message || ex.problem)) || '');
                 });
@@ -906,7 +932,7 @@
             async update(row, repo) {
                 row.busy = 'save';
                 try {
-                    await Config.writeRepo(repo);
+                    await Config.writeRepo(keepExtraCredentials(row.repo, repo));
                 } catch (e) {
                     this.alert = toAlert(e, 'Saving repository', row && row.id);
                 } finally {
@@ -1527,7 +1553,7 @@
         fieldsFor, blankForm, repoToFormState, formStateToRepo, mergeKind, validateForm,
         floorValue, limitEcho, guardNotes,
         formatSize, formatCount, toRow, unreadableFrom, toAlert, okAlert, resultAlert,
-        isAlreadyInitialised, deleteMessage, resticOptions, remoteOf, classifyRepoFailure,
+        isAlreadyInitialised, deleteMessage, keepExtraCredentials, resticOptions, remoteOf, classifyRepoFailure,
         mount, repoEditDialog, hangarReposUi, hangarRepoEdit
     };
     root.HangarReposUi = HangarReposUi;

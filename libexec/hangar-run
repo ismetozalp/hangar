@@ -350,12 +350,40 @@ def repo_url(repo):
     die(1, "unknown repository kind", kind=kind)
 
 
+# Mirror of ENV_FIELDS in js/core/repos.js: the names the repository form saves.
+ENV_FIELDS = {
+    "s3": {"accessKeyId": "AWS_ACCESS_KEY_ID", "secretAccessKey": "AWS_SECRET_ACCESS_KEY"},
+    "b2": {"accountId": "B2_ACCOUNT_ID", "accountKey": "B2_ACCOUNT_KEY"},
+    "azure": {"accountName": "AZURE_ACCOUNT_NAME", "accountKey": "AZURE_ACCOUNT_KEY"},
+    "gs": {"projectId": "GOOGLE_PROJECT_ID"},
+}
+ENV_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+
+
 def backend_env(repo):
+    """Mirror of HangarRepos.envFor: the credentials restic reads from its environment.
+
+    The form saves its own field names; a hand-written file can carry a
+    `credentials` map of environment names. Both work, and the form's fields win.
+    """
+    def text(value):
+        # Text, or a whole number typed without quotes. Same rules as
+        # credentialText() in repos.js, down to which characters are blank.
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2 ** 53:
+            return str(value)
+        return value if isinstance(value, str) and value.strip(" \t\r\n\f\v") else ""
+
     env = {}
-    creds = repo.get("credentials") or {}
-    for key, value in creds.items():
-        # Credential names are fixed by restic's backends; pass them through as-is.
-        env[str(key)] = str(value)
+    creds = repo.get("credentials")
+    if isinstance(creds, dict):
+        for name, value in creds.items():
+            if ENV_NAME_RE.fullmatch(name) and text(value):
+                env[name] = text(value)
+    for field, name in ENV_FIELDS.get(repo.get("kind", "local"), {}).items():
+        if text(repo.get(field)):
+            env[name] = text(repo[field])
     return env
 
 
@@ -2058,7 +2086,10 @@ def main(argv):
     if print_plan:
         # Machine-readable dry run. The node integration tests use this to assert the
         # helper and js/core/* agree on how a job becomes a restic command line.
-        json.dump(plan, sys.stdout, sort_keys=True, indent=2)
+        # The names of the credentials, never their values: a plan gets pasted into
+        # bug reports.
+        shown = dict(plan, env={name: "***" for name in plan["env"]})
+        json.dump(shown, sys.stdout, sort_keys=True, indent=2)
         sys.stdout.write("\n")
         return 0
 

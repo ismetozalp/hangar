@@ -858,10 +858,10 @@
             return function (repo) {
                 if (!D.restic || !D.repos || !D.secrets)
                     throw failure(D, 'A core module required to talk to restic is missing.');
-                return D.restic.run(op, {
+                return D.restic.run(op, Object.assign({
                     repoUrl: D.repos.buildUrl(repo),
                     passwordFile: D.secrets.keyPath(repo.id)
-                });
+                }, D.repos.spawnEnv(repo)));
             };
         }
 

@@ -1876,7 +1876,9 @@
 
                 try {
                     if (!Restic || !Repos || !Secrets) throw err('GENERIC', 'A required module is not loaded.');
-                    const opts = backupOpts(j, Repos.buildUrl(repo), Secrets.keyPath(repo.id));
+                    const opts = Object.assign(
+                        backupOpts(j, Repos.buildUrl(repo), Secrets.keyPath(repo.id)),
+                        Repos.spawnEnv(repo));
                     const self = this;
                     const result = await Restic.run('backup', opts, (status) => {
                         // restic emits a status line several times a second; assigning
@@ -1973,7 +1975,9 @@
                     // buildUrl and keyPath both throw on a repository definition that
                     // no longer validates, and that has to become the banner, not an
                     // unhandled rejection out of a click handler.
-                    const opts = { repoUrl: Repos.buildUrl(repo), passwordFile: Secrets.keyPath(repo.id) };
+                    const opts = Object.assign(
+                        { repoUrl: Repos.buildUrl(repo), passwordFile: Secrets.keyPath(repo.id) },
+                        Repos.spawnEnv(repo));
                     switch (f.remediation) {
                     case 'unlock':
                         await Restic.run('unlock', opts);

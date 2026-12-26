@@ -73,6 +73,7 @@
     const FIELD_ARTICLE = { endpoint: 'an' };
 
     const ID_RE = /^[a-z0-9-]+$/;
+    const ENV_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*$/;
 
     function fail(message, detail) {
         throw Errors.create(Errors.KIND.GENERIC, message, detail === undefined ? null : detail);
@@ -275,15 +276,43 @@
         return problems;
     }
 
+    // Text, or a whole number typed without quotes; anything else is no credential.
+    // ASCII whitespace only, because trim() and Python's strip() differ beyond it.
+    function credentialText(v) {
+        if (Number.isSafeInteger(v)) return String(v);
+        return typeof v === 'string' && /[^ \t\r\n\f\v]/.test(v) ? v : '';
+    }
+
+    // Two shapes exist on disk and both must work: the form saves its own field
+    // names (accessKeyId), and a hand-written file can carry a `credentials` map
+    // of environment names. The form's fields win, because those are the ones a
+    // user can see and edit. backend_env() in libexec/hangar-run is the mirror of
+    // this function; the integration tests assert that the two agree.
     function envFor(repo) {
         const env = {};
         if (!repo || typeof repo !== 'object') return env;
+        const extra = repo.credentials;
+        if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+            Object.keys(extra).forEach((name) => {
+                const v = credentialText(extra[name]);
+                if (ENV_NAME_RE.test(name) && v !== '') env[name] = v;
+            });
+        }
         const map = ENV_FIELDS[str(repo.kind)];
         if (!map) return env;
         Object.keys(map).forEach((field) => {
-            if (!blank(repo[field])) env[map[field]] = str(repo[field]);
+            const v = credentialText(repo[field]);
+            if (v !== '') env[map[field]] = v;
         });
         return env;
+    }
+
+    // envFor() as options for cockpit.spawn: { environ: ['NAME=value'] }, or {}
+    // when the backend needs none. Never on argv, which every user can read in ps.
+    function spawnEnv(repo) {
+        const env = envFor(repo);
+        const environ = Object.keys(env).sort().map((k) => k + '=' + env[k]);
+        return environ.length ? { environ: environ } : {};
     }
 
     // The size limit read back as a sentence, or '' when the repository has none.
@@ -372,7 +401,7 @@
 
     const HangarRepos = {
         KINDS, SCHEMES, REQUIRED,
-        buildUrl, parseUrl, validate, envFor, describe,
+        buildUrl, parseUrl, validate, envFor, spawnEnv, ENV_FIELDS, describe,
         parseRcloneRemotes, listRcloneRemotes
     };
     root.HangarRepos = HangarRepos;

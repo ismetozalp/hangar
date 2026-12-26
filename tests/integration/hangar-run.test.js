@@ -218,8 +218,9 @@ test('backend credentials are exported as environment, never as CLI arguments', 
     });
     withConfig([repo], [SIMPLE_JOB], (dir) => {
         const p = plan(dir, 'nightly');
-        assert.equal(p.env.AWS_ACCESS_KEY_ID, 'AKIA');
-        assert.equal(p.env.AWS_SECRET_ACCESS_KEY, 'shhh');
+        // Names only: a printed plan ends up in bug reports.
+        assert.deepEqual(p.env, { AWS_ACCESS_KEY_ID: '***', AWS_SECRET_ACCESS_KEY: '***' });
+        assert.ok(!JSON.stringify(p).includes('shhh'));
         assert.ok(!p.backup.join(' ').includes('shhh'));
         assert.ok(!(p.forget || []).join(' ').includes('shhh'));
     });
@@ -1039,3 +1040,51 @@ test('an unblocked run never unlocks anything', async () => {
             'nothing was blocked, so nothing is unlocked');
     });
 });
+
+// ---- backend credentials (issue #4) ---------------------------------------
+
+const ReposUi = require('../../js/features/repos-ui.js');
+
+const formRepo = (kind, fields) => ReposUi.formStateToRepo(kind, Object.assign({ id: 'main' }, fields));
+const S3_FIELDS = { endpoint: 's3.example.com', bucket: 'bk', accessKeyId: 'AKIA', secretAccessKey: 'shhh' };
+const CREDENTIAL_REPOS = {
+    's3 from the form': formRepo('s3', S3_FIELDS),
+    'b2 from the form': formRepo('b2', { bucket: 'bk', accountId: 'id', accountKey: 'key' }),
+    'azure from the form': formRepo('azure', { container: 'c', accountName: 'n', accountKey: 'key' }),
+    'gs from the form': formRepo('gs', { bucket: 'bk', projectId: 'p' }),
+    'a hand-written map': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b',
+        credentials: { AWS_ACCESS_KEY_ID: 'AKIA', AWS_SECRET_ACCESS_KEY: 'shhh' } },
+    'both, where the form wins': Object.assign(formRepo('s3', S3_FIELDS),
+        { credentials: { AWS_ACCESS_KEY_ID: 'old', AWS_SESSION_TOKEN: 'tok' } }),
+    'unusable values': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b', accessKeyId: '  ',
+        credentials: { 'A=B': 'x', AWS_SESSION_TOKEN: null, AWS_PROFILE: '', AWS_REGION: ['x'], AWS_OK: true } },
+    'values the two languages could read differently': { id: 'main', kind: 'b2', bucket: 'b',
+        accountId: true, accountKey: '\u0085',
+        credentials: { B2_ACCOUNT_ID: 12345, AWS_A: 1e-7, AWS_B: 1e21, AWS_C: '\ufeff', ['__proto__']: 'x' } },
+    'a map that is not one': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b', credentials: ['x'] }
+};
+
+for (const [name, repo] of Object.entries(CREDENTIAL_REPOS)) {
+    test('restic gets the same credentials from the runner as from the page: ' + name, async () => {
+        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_'];
+        const stub = `#!/bin/sh
+env | grep -E '^(${names.join('|')}|A=)' | sort > "$HANGAR_CONF_DIR/env.$(echo "$*" | grep -q ' forget ' && echo forget || echo backup)"
+echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
+`;
+        const job = { id: 'vols', repo: 'main', retention: { daily: 7 },
+            sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
+        await withStubHost(job, { restic: stub }, async (host) => {
+            for (const k of Object.keys(host.env)) if (names.some((n) => k.startsWith(n))) delete host.env[k];
+            fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'), JSON.stringify(repo));
+            const res = require('node:child_process').spawnSync('python3', [HELPER, 'vols'],
+                { env: host.env, encoding: 'utf8' });
+            assert.equal(res.status, 0, res.stderr);
+            const want = Repos.spawnEnv(repo).environ || [];
+            for (const op of ['backup', 'forget']) {
+                const got = fs.readFileSync(path.join(host.dir, 'env.' + op), 'utf8').split('\n').filter(Boolean);
+                assert.deepEqual(got.sort(), want.slice().sort(), op);
+            }
+            assert.ok(!/shhh/.test(res.stderr + res.stdout), 'a secret reached the journal');
+        });
+    });
+}

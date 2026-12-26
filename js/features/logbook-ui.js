@@ -584,11 +584,13 @@
     // Opening the channel can fail outright (no superuser bridge, protocol error).
     // Callers only ever .catch() this, so a synchronous throw would escape every
     // error path they have.
-    function spawnText(argv) {
+    function spawnText(argv, environ) {
         if (!hasCockpit())
             return Promise.reject(fail('cockpit is unavailable', { argv: argv }));
         try {
-            return Promise.resolve(cockpit.spawn(argv, { superuser: 'require', err: 'message' }));
+            const spawnOpts = { superuser: 'require', err: 'message' };
+            if (environ) spawnOpts.environ = environ;
+            return Promise.resolve(cockpit.spawn(argv, spawnOpts));
         } catch (e) {
             return Promise.reject(fail((e && e.message) || 'Could not start the command',
                 { argv: argv }));
@@ -606,7 +608,7 @@
         } catch (e) {
             return Promise.reject(e);
         }
-        return spawnText(argv).catch((ex) => {
+        return spawnText(argv, opts && opts.environ).catch((ex) => {
             // An already-typed failure is one restic never got to see — the channel
             // was refused, or there is no cockpit. Passing it through classifyExit
             // would relabel it 'restic exited with an unexpected status' and lose
@@ -950,7 +952,7 @@
                 return Object.assign({
                     repoUrl: this.repoUrl(),
                     passwordFile: Secrets.keyPath(this.repoId)
-                }, extra || {});
+                }, Repos.spawnEnv(this.repo), extra || {});
             },
 
             async loadSnapshots() {

@@ -921,12 +921,12 @@
                     try {
                         const repo = await Config.readRepo(id);
                         if (!repo) continue;
-                        out.push({
+                        out.push(Object.assign({
                             id: id,
                             kind: str(repo.kind),
                             url: Repos.buildUrl(repo),
                             label: Repos.describe(repo)
-                        });
+                        }, Repos.spawnEnv(repo)));
                     } catch (e) {
                         // One unreadable repository definition must not hide the rest.
                         out.push({ id: id, kind: '', url: '', label: 'Could not read this repository definition.' });
@@ -1206,10 +1206,17 @@
 
             async resticFix(op, done) {
                 try {
-                    await Restic.run(op, {
-                        repoUrl: trim(this.form.repoUrl),
-                        passwordFile: trim(this.form.keyPath) || Secrets.keyPath(trim(this.form.repoId))
+                    const url = trim(this.form.repoUrl);
+                    // The address can be edited by hand. The credentials belong to the
+                    // configured one and must not be sent to a different server.
+                    const id = trim(this.form.repoId);
+                    const known = (this.repos || []).find(function (r) {
+                        return r && r.id === id && r.url === url;
                     });
+                    await Restic.run(op, Object.assign({
+                        repoUrl: url,
+                        passwordFile: trim(this.form.keyPath) || Secrets.keyPath(trim(this.form.repoId))
+                    }, known && known.environ ? { environ: known.environ } : {}));
                     this.error = null;
                     this.notice = done || 'Done. Try the operation again.';
                 } catch (e) {
