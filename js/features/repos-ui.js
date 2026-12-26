@@ -932,7 +932,9 @@
             async update(row, repo) {
                 row.busy = 'save';
                 try {
-                    await Config.writeRepo(keepExtraCredentials(row.repo, repo));
+                    const next = keepExtraCredentials(row.repo, repo);
+                    await Config.writeRepo(next);
+                    if (!Repos.spawnEnv(next).environ) await Secrets.removeEnv(next.id);
                 } catch (e) {
                     this.alert = toAlert(e, 'Saving repository', row && row.id);
                 } finally {
@@ -972,11 +974,9 @@
                         keyError = e;
                     }
                     await removeRepoFile(row.id);
-                    // The copy made for the rescue image. Only backends with
-                    // credentials ever have one.
-                    if (Repos.spawnEnv(row.repo).environ) {
-                        try { await Secrets.removeEnv(row.id); } catch (e) { keyError = keyError || e; }
-                    }
+                    // The copy made for the rescue image. Whether there is one does
+                    // not follow from the definition: its keys may have been cleared.
+                    try { await Secrets.removeEnv(row.id); } catch (e) { keyError = keyError || e; }
                     if (keyError) this.alert = toAlert(keyError, 'Removing the stored password', row.id);
                 } catch (e) {
                     this.alert = toAlert(e, 'Removing repository', row.id);

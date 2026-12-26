@@ -1239,3 +1239,46 @@ test('the repository in the record does not depend on its login', async () => {
     }
     assert.equal(new Set(seen).size, 1);
 });
+
+test('a prune whose restic was stopped ends the run as stopped', async () => {
+    const stub = `#!/bin/sh
+case "$*" in *' forget '*) exit 130;; esac
+${SUMMARY}
+`;
+    await withStubHost(RETENTION_JOB, { restic: stub }, async (host) => {
+        assert.equal(runToEnd(host).status, 130);
+        assert.equal(host.state().prune_kind, 'CANCELLED');
+        assert.equal(host.state().last_complete.snapshot, 'new');
+    });
+});
+
+test('a container that cannot be stopped leaves a failed record', async () => {
+    const podman = PODMAN_STUB.replace(/exit 0\n$/, '[ "$1" = stop ] && exit 1\nexit 0\n');
+    await withStubHost(KILLABLE_JOB, { podman, restic: RESTIC_STUB_OK }, async (host) => {
+        assert.equal(runToEnd(host).status, 4);
+        assert.equal(host.state().status, 'failed');
+        assert.equal(host.state().kind, 'HOOK_FAILED');
+    });
+});
+
+test('a run stopped while it starts the containers again starts them and does not prune', async () => {
+    // Hangs on the first start only. The log line stands in for the "restic "
+    // that runAndSignal waits for.
+    const podman = PODMAN_STUB.replace(/exit 0\n$/, `if [ "$1" = start ] && [ ! -e "$HANGAR_CONF_DIR/once" ]; then
+  touch "$HANGAR_CONF_DIR/once"; echo "restic is done" >> "$HANGAR_TEST_CMD_LOG"; exec sleep 15
+fi
+exit 0
+`);
+    const restic = `#!/bin/sh
+case "$*" in *' forget '*) echo forget >> "$HANGAR_TEST_CMD_LOG";; esac
+${SUMMARY}
+`;
+    await withStubHost(KILLABLE_JOB, { podman, restic }, async (host) => {
+        assert.equal((await runAndSignal(host, 'SIGTERM')).code, 130);
+        assert.equal(host.commands().filter((c) => c === 'podman start postgres').length, 2);
+        assert.ok(!host.commands().includes('forget'));
+        assert.equal(host.state().snapshot, 'new');
+        assert.equal(host.state().post_failures, 0);
+        assert.equal(host.state().prune_kind, 'CANCELLED');
+    });
+});

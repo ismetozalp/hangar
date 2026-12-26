@@ -178,25 +178,28 @@ test('saving and building the rescue image writes the credentials, not into loca
             await c.build();
         } finally { delete globalThis.cockpit; }
     });
-    assert.match(files['/etc/hangar/repos/off.env'], /export AWS_SECRET_ACCESS_KEY='shhh'/);
+    assert.match(files['/etc/hangar/repos/off.env'], /^AWS_SECRET_ACCESS_KEY=shhh$/m);
     assert.deepEqual(modes[0], ['0600', '/etc/hangar/repos/off.env']);
     assert.match(files['/etc/rear/local.conf'], /COPY_AS_IS\+=\([^)]*off\.env/);
     for (const p of ['/etc/rear/local.conf', '/etc/hangar/dr.json'])
         assert.ok(!files[p].includes('shhh'), 'a secret is in ' + p);
 });
 
-test('a sourced local.conf hands restic the credentials, whatever they contain', () => {
+test('local.conf hands restic the credentials, whatever they contain', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hangar-dr-'));
     try {
         const envFile = path.join(dir, 'off.env');
-        const nasty = 'a\'b$(touch ' + dir + '/pwned)`id`"\\ \n=z';
+        const nasty = 'a\'b$(touch ' + dir + '/pwned)`id`"\\ =z ';
         fs.writeFileSync(envFile, Dr.renderEnv(['AWS_SECRET_ACCESS_KEY=' + nasty]));
         fs.writeFileSync(path.join(dir, 'local.conf'), Dr.renderLocalConf(
             { repoId: 'off', repoUrl: 's3:e/b', repoKind: 's3', envFile: envFile }));
         fs.writeFileSync(path.join(dir, 'restic'), '#!/bin/sh\nprintf %s "$AWS_SECRET_ACCESS_KEY"\n', { mode: 0o755 });
-        const run = () => spawnSync('bash', ['-ec',
+        const run = () => spawnSync('bash', ['-exc',
             '. "$1/local.conf"; PATH="$1:$PATH"; eval "${EXTERNAL_RESTORE[@]}"', '-', dir], { encoding: 'utf8' });
-        assert.equal(run().stdout, nasty);
+        const res = run();
+        assert.equal(res.stdout, nasty);
+        assert.ok(!res.stderr.includes('pwned'), 'a trace shows the secret');
+        assert.throws(() => Dr.renderEnv(['A=x\ny']), (e) => !/x/.test(e.message));
         assert.ok(!fs.existsSync(path.join(dir, 'pwned')));
         fs.rmSync(envFile);
         assert.equal(run().status, 0, 'a missing file must not stop ReaR');
@@ -208,4 +211,28 @@ test('a sourced local.conf hands restic the credentials, whatever they contain',
 test('a repository without credentials gets no credentials file', () => {
     assert.ok(!Dr.renderLocalConf({ repoId: 'nas', repoUrl: '/srv/b', repoKind: 'local' }).includes('.env'));
     assert.equal(Secrets.envPath('nas'), '/etc/hangar/repos/nas.env');
+});
+
+test('removing a repository, or its credentials, removes the copy for the rescue image', async () => {
+    const removed = [];
+    globalThis.cockpit = {
+        spawn: () => Promise.resolve(''),
+        file: (p) => ({ replace: async (t) => { if (t === null) removed.push(p); }, close() {} })
+    };
+    const saved = globalThis.HangarDialogs;
+    globalThis.HangarDialogs = { confirmDialog: async () => true };
+    try {
+        const c = ReposUi.hangarReposUi();
+        c.refresh = async () => {};
+        await c.update(ReposUi.toRow(S3), S3);
+        assert.deepEqual(removed, []);
+        const cleared = { id: 'off', kind: 's3', endpoint: 's3.example.com', bucket: 'bk' };
+        await c.update(ReposUi.toRow(S3), cleared);
+        assert.deepEqual(removed.splice(0), ['/etc/hangar/repos/off.env']);
+        await c.remove(ReposUi.toRow(cleared));
+        assert.ok(removed.includes('/etc/hangar/repos/off.env'));
+    } finally {
+        delete globalThis.cockpit;
+        globalThis.HangarDialogs = saved;
+    }
 });

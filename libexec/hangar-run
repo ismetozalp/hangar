@@ -1429,6 +1429,14 @@ def build_plan(job, repo):
     return plan
 
 
+class SourceFailed(Exception):
+    """A step that prepares a source, such as stopping a container, failed."""
+
+    def __init__(self, **fields):
+        super().__init__("source pre-command failed")
+        self.fields = fields
+
+
 class HookFailed(Exception):
     """A shell hook of the job did not exit with 0."""
 
@@ -1490,21 +1498,28 @@ def run_pre_steps(steps, env):
             # die() raises SystemExit, so the caller's `finally` still runs every
             # post step. Continuing instead would back up a database that was
             # never actually paused while telling the user it was.
-            die(4, "source pre-command failed", source=st.get("source"),
-                argv=st["argv"], exit_code=code, error=message)
+            raise SourceFailed(source=st.get("source"),
+                               argv=st["argv"], exit_code=code, error=message)
 
 
 def run_post_steps(steps, env):
-    """Run every post step, whatever happened, and report how many failed.
+    """Run every post step, whatever happened; return (how many failed, Interrupted or None).
 
     Never aborts on the first failure: the steps still queued are the ones that
     restart the remaining containers. A container left stopped, or a VM left
     frozen, because a backup errored is a worse outcome than a failed backup.
     """
     failed = 0
+    interrupted = None
     for st in steps:
         try:
-            code, message = run_step(st, env)
+            try:
+                code, message = run_step(st, env)
+            except Interrupted as e:
+                # The signal ended this step too, and its container would stay
+                # down. Once more; a second signal ends the process.
+                interrupted = e
+                code, message = run_step(st, env)
         except Exception as e:              # noqa: BLE001 — deliberately total
             # The steps still queued are the ones that start the remaining
             # containers and thaw the remaining guests. Whatever one step manages
@@ -1514,14 +1529,14 @@ def run_post_steps(steps, env):
             failed += 1
             log("error", "source post-command failed", source=st.get("source"),
                 argv=st["argv"], exit_code=code, error=message)
-    return failed
+    return failed, interrupted
 
 
 class Interrupted(Exception):
     """SIGTERM or SIGINT arrived while the backup was running."""
 
     def __init__(self, signum):
-        super().__init__("interrupted by signal %d" % signum)
+        super().__init__("interrupted by signal %s" % signum)
         self.signum = signum
 
 
@@ -2130,6 +2145,10 @@ def main(argv):
     run = {}
     try:
         return run_job(argv, run)
+    except SourceFailed as e:
+        write_state(run["job"], dict(run["failure"], status="failed", kind="HOOK_FAILED",
+                                     source=e.fields["source"], finished=time.time()))
+        die(4, str(e), **e.fields)
     except HookFailed as e:
         # After the backup the snapshot exists, so this is not a failed backup.
         # It is not a clean run either: the hook may have reported missing data.
@@ -2215,6 +2234,7 @@ def run_job(argv, run):
     # and the guests still have to be thawed.
     post_failures = 0
     interrupted = None
+    stopped_in_cleanup = None
     try:
         run_pre_steps(plan["pre"], env)
         code, summary, errors, stderr_text = stream_restic(plan["backup"], env, "backup")
@@ -2225,7 +2245,7 @@ def run_job(argv, run):
         interrupted = e
         code, summary, errors, stderr_text = EXIT_CANCELLED, None, [], ""
     finally:
-        post_failures = run_post_steps(plan["post"], env)
+        post_failures, stopped_in_cleanup = run_post_steps(plan["post"], env)
 
     kind = classify_run(code, stderr_text)
 
@@ -2270,9 +2290,13 @@ def run_job(argv, run):
         "post_failures": post_failures,
     }
     run["record"] = record
+    if stopped_in_cleanup:
+        raise stopped_in_cleanup
 
     if plan["forget"]:
         fcode, _fsummary, _ferrors, fstderr = forget_with_lock_retry(plan["forget"], env, repo_id)
+        if fcode == EXIT_CANCELLED:
+            raise Interrupted(None)     # restic got the signal and we did not
         if fcode != 0:
             record["status"] = "prune-failed"
             record["prune_exit_code"] = fcode
