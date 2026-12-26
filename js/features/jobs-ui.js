@@ -991,7 +991,8 @@
         NO_SPACE: 'the destination is out of space',
         NETWORK: 'the repository could not be reached',
         AUTH_EXPIRED: 'the destination\'s sign-in has expired',
-        CANCELLED: 'cancelled'
+        CANCELLED: 'cancelled',
+        HOOK_FAILED: 'the command before the backup failed'
     };
 
     function lastResultLabel(state) {
@@ -1006,6 +1007,8 @@
             };
         case 'prune-failed':
             return { tone: 'partial', text: 'Backed up, but thinning failed' };
+        case 'hook-failed':
+            return { tone: 'partial', text: 'Backed up, but the command after it reported a problem' };
         case 'failed': {
             // The kind is an internal enum: "Failed (AUTH_EXPIRED)" tells a user
             // nothing they can act on, and the Overview already knows how to say
