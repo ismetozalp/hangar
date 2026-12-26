@@ -951,7 +951,26 @@
 
             // --- derived -------------------------------------------------
 
-            config() { return drFormToConfig(this.form); },
+            // The address can be edited by hand. The credentials belong to the
+            // configured one and must not be sent to a different server.
+            environ() {
+                const repo = this.selectedRepo();
+                return (repo && repo.url === trim(this.form.repoUrl) && repo.environ) || null;
+            },
+
+            config() {
+                const cfg = drFormToConfig(this.form);
+                if (this.environ()) cfg.envFile = Secrets.envPath(cfg.repoId);
+                return cfg;
+            },
+
+            // Written on save and again before a build, from the definition as it
+            // is now: the keys can have been changed since.
+            async writeEnv() {
+                await this.loadRepos();
+                const environ = this.environ();
+                if (environ) await Secrets.writeEnv(trim(this.form.repoId), Dr.renderEnv(environ));
+            },
 
             // The shared folder/file picker. Two behaviours, deliberately:
 
@@ -1050,6 +1069,7 @@
                 if (!this.valid()) return false;
                 this.saving = true;
                 try {
+                    await this.writeEnv();
                     const cfg = this.config();
                     await Dr.writeLocalConf(cfg);
                     await Config.writeJson(drJsonPath(),
@@ -1100,6 +1120,13 @@
                 this.partial = null;
                 this.notice = '';
                 this.drillResult = null;
+
+                try {
+                    await this.writeEnv();
+                } catch (e) {
+                    this.setError(e);
+                    return null;
+                }
 
                 // Before anything is built, not after several minutes of it.
                 const matches = await this.configMatchesDisk();
@@ -1206,17 +1233,11 @@
 
             async resticFix(op, done) {
                 try {
-                    const url = trim(this.form.repoUrl);
-                    // The address can be edited by hand. The credentials belong to the
-                    // configured one and must not be sent to a different server.
-                    const id = trim(this.form.repoId);
-                    const known = (this.repos || []).find(function (r) {
-                        return r && r.id === id && r.url === url;
-                    });
+                    const environ = this.environ();
                     await Restic.run(op, Object.assign({
-                        repoUrl: url,
+                        repoUrl: trim(this.form.repoUrl),
                         passwordFile: trim(this.form.keyPath) || Secrets.keyPath(trim(this.form.repoId))
-                    }, known && known.environ ? { environ: known.environ } : {}));
+                    }, environ ? { environ: environ } : {}));
                     this.error = null;
                     this.notice = done || 'Done. Try the operation again.';
                 } catch (e) {

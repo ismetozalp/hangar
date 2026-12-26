@@ -251,7 +251,27 @@
             const path = keyPath(repoIdOf(repoId));
             if (typeof password !== 'string' || password === '')
                 throw fail('repository password must be a non-empty string', { path });
-            if (!hasCockpit()) throw noCockpit('writeKey');
+            return writePrivate(path, password, 'writeKey');
+        });
+    }
+
+    // Backend credentials for the rescue image, as a shell file beside the key.
+    // Everything else reads them from the repository definition.
+    function envPath(repoId) {
+        return keyPath(repoId).slice(0, -KEY_SUFFIX.length) + '.env';
+    }
+
+    function writeEnv(repoId, text) {
+        return Promise.resolve().then(() => writePrivate(envPath(repoIdOf(repoId)), text, 'writeEnv'));
+    }
+
+    function removeEnv(repoId) {
+        return Promise.resolve().then(() => removePrivate(envPath(repoIdOf(repoId)), 'removeEnv'));
+    }
+
+    function writePrivate(path, content, op) {
+        return Promise.resolve().then(() => {
+            if (!hasCockpit()) throw noCockpit(op);
             // The directory is created 0700 root:root BEFORE the write: the new
             // file lands under the bridge's umask, so without a private parent
             // there is a window where the key is world-readable until chmod runs.
@@ -260,25 +280,30 @@
                 .then(() => {
                     const f = cockpit.file(path, { superuser: 'require' });
                     // No trailing newline: the file content IS the password.
-                    return f.replace(password).then(() => f.close(),
+                    return f.replace(content).then(() => f.close(),
                         (e) => { f.close(); throw e; });
                 })
                 .then(() => cockpit.spawn(['chmod', KEY_MODE, path], { superuser: 'require', err: 'message' }))
                 .then(() => cockpit.spawn(['chown', KEY_OWNER, path], { superuser: 'require', err: 'message' }))
                 .then(() => path)                       // the path, never the password
-                .catch((e) => { throw ioError(e, path, 'writeKey'); });
+                .catch((e) => { throw ioError(e, path, op); });
         });
     }
 
     function removeKey(repoId) {
         return Promise.resolve().then(() => {
-            const path = keyPath(repoIdOf(repoId));
-            if (!hasCockpit()) throw noCockpit('removeKey');
+            return removePrivate(keyPath(repoIdOf(repoId)), 'removeKey');
+        });
+    }
+
+    function removePrivate(path, op) {
+        return Promise.resolve().then(() => {
+            if (!hasCockpit()) throw noCockpit(op);
             const f = cockpit.file(path, { superuser: 'require' });
             // replace(null) unlinks. An already-absent key is success: removal is
             // idempotent so a half-finished repo delete can always be retried.
             return f.replace(null).then(() => { f.close(); return path; },
-                (e) => { f.close(); throw ioError(e, path, 'removeKey'); });
+                (e) => { f.close(); throw ioError(e, path, op); });
         });
     }
 
@@ -287,7 +312,7 @@
         CRED_PREFIX, CRED_DIR, MASK, MAX_ID_LEN, ID_RE,
         validateRepoId, keyPath, passwordArgs, credentialName, credentialLines,
         credentialEnv, credentialEnvLines, redact,
-        readKey, writeKey, removeKey
+        readKey, writeKey, removeKey, envPath, writeEnv, removeEnv
     };
     root.HangarSecrets = HangarSecrets;
     if (typeof module !== 'undefined' && module.exports) module.exports = HangarSecrets;

@@ -272,7 +272,8 @@ sshd@nas's password:
 ```
 
 **The finished rescue image is a credential.** It contains your repository
-password and, for SFTP, a key that can log into your backup server. Treat the
+password and the keys to your storage: an SSH key for SFTP, the access keys for
+S3, B2, Azure or Google Cloud. After changing those keys, build a new image. Treat the
 ISO like the password it carries.
 
 ### What a successful drill looks like
@@ -446,8 +447,9 @@ retains.
 
 ```
 /etc/hangar/config.json          global settings
-/etc/hangar/repos/<id>.json      repository definition (never secrets)
+/etc/hangar/repos/<id>.json      repository definition, with any storage keys
 /etc/hangar/repos/<id>.key       repository password, 0600 root:root
+/etc/hangar/repos/<id>.env       storage keys for the rescue image, 0600 root:root
 /etc/hangar/jobs/<id>.json       job definition
 /etc/hangar/dr.json              disaster recovery configuration
 /var/lib/hangar/state/<id>.json  last run record, survives reboot

@@ -972,6 +972,11 @@
                         keyError = e;
                     }
                     await removeRepoFile(row.id);
+                    // The copy made for the rescue image. Only backends with
+                    // credentials ever have one.
+                    if (Repos.spawnEnv(row.repo).environ) {
+                        try { await Secrets.removeEnv(row.id); } catch (e) { keyError = keyError || e; }
+                    }
                     if (keyError) this.alert = toAlert(keyError, 'Removing the stored password', row.id);
                 } catch (e) {
                     this.alert = toAlert(e, 'Removing repository', row.id);

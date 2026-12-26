@@ -146,3 +146,66 @@ test('editing a repository keeps credentials that were written by hand', () => {
     assert.equal(shown.accessKeyId, 'AKIA');
     assert.equal(shown.prefix, '');
 });
+
+// ---- the rescue image ------------------------------------------------------
+
+const Dr = require('../../js/core/dr.js');
+const Secrets = require('../../js/core/secrets.js');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+test('saving and building the rescue image writes the credentials, not into local.conf', async () => {
+    const files = {};
+    const modes = [];
+    const c = RecoveryUi.hangarRecoveryUi();
+    await withRepo(S3, async () => {
+        globalThis.cockpit = {
+            spawn(argv) { if (argv[0] === 'chmod') modes.push(argv.slice(1)); return Promise.resolve(''); },
+            file: (p) => ({
+                read: async () => (p in files ? files[p] : null),
+                replace: async (t) => { files[p] = t; },
+                close() {}
+            })
+        };
+        try {
+            await c.loadRepos();
+            c.form.repoId = 'off';
+            c.onRepoChange();
+            assert.equal(await c.save(), true, JSON.stringify(c.error));
+            files['/etc/hangar/repos/off.env'] = 'stale';
+            await c.build();
+        } finally { delete globalThis.cockpit; }
+    });
+    assert.match(files['/etc/hangar/repos/off.env'], /export AWS_SECRET_ACCESS_KEY='shhh'/);
+    assert.deepEqual(modes[0], ['0600', '/etc/hangar/repos/off.env']);
+    assert.match(files['/etc/rear/local.conf'], /COPY_AS_IS\+=\([^)]*off\.env/);
+    for (const p of ['/etc/rear/local.conf', '/etc/hangar/dr.json'])
+        assert.ok(!files[p].includes('shhh'), 'a secret is in ' + p);
+});
+
+test('a sourced local.conf hands restic the credentials, whatever they contain', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hangar-dr-'));
+    try {
+        const envFile = path.join(dir, 'off.env');
+        const nasty = 'a\'b$(touch ' + dir + '/pwned)`id`"\\ \n=z';
+        fs.writeFileSync(envFile, Dr.renderEnv(['AWS_SECRET_ACCESS_KEY=' + nasty]));
+        fs.writeFileSync(path.join(dir, 'local.conf'), Dr.renderLocalConf(
+            { repoId: 'off', repoUrl: 's3:e/b', repoKind: 's3', envFile: envFile }));
+        fs.writeFileSync(path.join(dir, 'restic'), '#!/bin/sh\nprintf %s "$AWS_SECRET_ACCESS_KEY"\n', { mode: 0o755 });
+        const run = () => spawnSync('bash', ['-ec',
+            '. "$1/local.conf"; PATH="$1:$PATH"; eval "${EXTERNAL_RESTORE[@]}"', '-', dir], { encoding: 'utf8' });
+        assert.equal(run().stdout, nasty);
+        assert.ok(!fs.existsSync(path.join(dir, 'pwned')));
+        fs.rmSync(envFile);
+        assert.equal(run().status, 0, 'a missing file must not stop ReaR');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a repository without credentials gets no credentials file', () => {
+    assert.ok(!Dr.renderLocalConf({ repoId: 'nas', repoUrl: '/srv/b', repoKind: 'local' }).includes('.env'));
+    assert.equal(Secrets.envPath('nas'), '/etc/hangar/repos/nas.env');
+});
