@@ -1173,3 +1173,69 @@ test('a run stopped during its pre hook is recorded as cancelled', async () => {
         assert.equal(host.commands().length, 1);
     });
 });
+
+// ---- what counts as complete, and as stopped ------------------------------
+
+const RETENTION_JOB = Object.assign({ retention: { daily: 7 } }, PLAIN_JOB);
+const SUMMARY = `echo '{"message_type":"summary","snapshot_id":"new"}'`;
+
+test('an incomplete snapshot never becomes the last complete one', async () => {
+    const stub = `#!/bin/sh
+case "$*" in *' forget '*) exit 1;; esac
+${SUMMARY}
+[ -e "$HANGAR_CONF_DIR/unreadable" ] && exit 3
+exit 0
+`;
+    await withStubHost(RETENTION_JOB, { restic: stub }, async (host) => {
+        assert.equal(runToEnd(host).status, 3);
+        const good = host.state().last_complete;
+        assert.equal(good.snapshot, 'new');
+        fs.writeFileSync(path.join(host.dir, 'unreadable'), '');
+        assert.equal(runToEnd(host).status, 3);
+        assert.equal(host.state().status, 'prune-failed');
+        assert.deepEqual(host.state().last_complete, good);
+    });
+});
+
+test('a restic that was stopped itself ends the run as stopped', async () => {
+    await withStubHost(PLAIN_JOB, { restic: '#!/bin/sh\nexit 130\n' }, async (host) => {
+        assert.equal(runToEnd(host).status, 130);
+        assert.equal(host.state().kind, 'CANCELLED');
+    });
+});
+
+test('a run stopped while it clears a stale lock does not go on pruning', async () => {
+    const stub = `#!/bin/sh
+case "$*" in
+*' forget '*) echo forget >> "$HANGAR_TEST_CMD_LOG"; exit 11;;
+*unlock*) echo "restic unlock" >> "$HANGAR_TEST_CMD_LOG"; exec sleep 60;;
+esac
+${SUMMARY}
+`;
+    await withStubHost(RETENTION_JOB, { restic: stub }, async (host) => {
+        assert.equal((await runAndSignal(host, 'SIGTERM')).code, 130);
+        assert.deepEqual(host.commands(), ['forget', 'restic unlock']);
+        assert.equal(host.state().prune_kind, 'CANCELLED');
+        assert.equal(host.state().snapshot, 'new');
+    });
+});
+
+test('the post hook can read the record of its own run', async () => {
+    const post = 'grep -q deadbeef "$HANGAR_STATE_DIR/vols.json"';
+    await withStubHost(HOOK_JOB({ post }), { restic: RESTIC_STUB_OK }, async (host) => {
+        assert.equal(runToEnd(host).status, 0);
+    });
+});
+
+test('the repository in the record does not depend on its login', async () => {
+    const seen = [];
+    for (const login of ['', 'me:one@', 'me:t/w@o@']) {
+        await withStubHost(PLAIN_JOB, { restic: RESTIC_STUB_OK }, async (host) => {
+            fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'), JSON.stringify(
+                { id: 'main', kind: 'rest', url: 'https://' + login + 'rest.example:8000/r' }));
+            assert.equal(runToEnd(host).status, 0);
+            seen.push(host.state().repository);
+        });
+    }
+    assert.equal(new Set(seen).size, 1);
+});

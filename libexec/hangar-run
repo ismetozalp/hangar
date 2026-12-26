@@ -1614,6 +1614,8 @@ def unlock_stale(forget_argv, env):
     argv = forget_argv[:cut] + ["unlock"]
     try:
         code, _s, _e, _err = stream_restic(argv, env, "unlock")
+    except Interrupted:
+        raise
     except Exception:
         return False
     if code == 0:
@@ -1966,6 +1968,7 @@ def run_size_guard(guard, env, repo_id=None):
     snapshot_count = None
     iterations = 0
     forgotten = []
+    stopped_by = None
 
     # Interrupted is caught around the WHOLE loop, not only around the forget: a
     # `stats` or `snapshots` on a large remote repository takes long enough for an
@@ -2025,6 +2028,7 @@ def run_size_guard(guard, env, repo_id=None):
                     break
                 current = measured
     except Interrupted as e:
+        stopped_by = e.signum
         outcome = guard_stop("unknown-size", guard_over_by(current, limit),
                              "interrupted by signal %d" % e.signum)
 
@@ -2048,6 +2052,8 @@ def run_size_guard(guard, env, repo_id=None):
     }
     if outcome.get("error"):
         record["error"] = outcome["error"]
+    if stopped_by is not None:
+        record["interrupted"] = stopped_by
 
     # Whatever the guard concluded, it measured — and the last measurement is
     # still the truth about this repository. Recorded even when the guard gave up
@@ -2079,7 +2085,12 @@ COMPLETE_STATES = ("ok", "prune-failed", "size-limit-exceeded")
 
 
 def repository_identity(repo_id, url):
-    """Which repository a run wrote to, without its URL, which can hold a password."""
+    """Which repository a run wrote to, without its URL, which can hold a password.
+
+    The login is removed before hashing: the state file is readable by everyone,
+    and a hash of a weak password can be guessed.
+    """
+    url = re.sub(r"://.*@", "://", url)
     return "%s:%s" % (repo_id, hashlib.sha256(url.encode("utf-8")).hexdigest())
 
 
@@ -2096,12 +2107,14 @@ def write_state(job_id, record):
     try:
         os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
         path = os.path.join(STATE_DIR, "%s.json" % job_id)
-        # A failed run must not hide when the last complete one was.
-        if record.get("status") in COMPLETE_STATES:
-            record["last_complete"] = {
-                key: record.get(key) for key in ("finished", "snapshot", "repository")}
-        else:
-            record["last_complete"] = read_previous(path).get("last_complete")
+        # A failed run must not hide when the last complete one was, so the record
+        # carries the previous one until this run replaces it. `kind` as well as
+        # the status: a later failure to prune replaces "partial", and a snapshot
+        # with unreadable files is not complete whatever happened after it.
+        # On a copy, because a post hook can still fail after this.
+        if record.get("status") in COMPLETE_STATES and record.get("kind") == "OK":
+            record = dict(record, last_complete={
+                key: record.get(key) for key in ("finished", "snapshot", "repository")})
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(record, fh, sort_keys=True, indent=2)
@@ -2184,7 +2197,10 @@ def run_job(argv, run):
     started = time.time()
     repository = repository_identity(repo_id, repo_url(repo))
     run["job"] = job_id
-    run["failure"] = {"job": job_id, "started": started, "repository": repository}
+    last_complete = read_previous(
+        os.path.join(STATE_DIR, "%s.json" % job_id)).get("last_complete")
+    run["failure"] = {"job": job_id, "started": started, "repository": repository,
+                      "last_complete": last_complete}
     hooks = job.get("hooks") or {}
 
     # Installed here rather than at import: --print-plan must stay a pure dry run,
@@ -2214,18 +2230,19 @@ def run_job(argv, run):
     kind = classify_run(code, stderr_text)
 
     if code not in (0, EXIT_READ_ERRORS):
-        write_state(job_id, {
-            "job": job_id, "status": "failed", "kind": kind, "repository": repository,
-            "started": started, "finished": time.time(), "exit_code": code,
-            "post_failures": post_failures,
-        })
-        if interrupted is not None:
+        write_state(job_id, dict(
+            run["failure"], status="failed", kind=kind, finished=time.time(),
+            exit_code=code, post_failures=post_failures))
+        # The code and not `interrupted`: restic also answers 130 on its own, when
+        # the signal reached it and not us.
+        if code == EXIT_CANCELLED:
             # Said as what it was. "backup failed" for a run an operator stopped
             # is the kind of wrong report that teaches people to ignore the log.
             # A status of its own: the unit of the host does not count a run that
             # an operator, or the lock of the host, stopped as a failure.
             die(EXIT_CANCELLED, "backup was interrupted", exit_code=code, kind=kind,
-                signal=interrupted.signum, post_failures=post_failures)
+                signal=interrupted.signum if interrupted else None,
+                post_failures=post_failures)
         if kind == "AUTH_EXPIRED":
             # The state file above is what the UI reads in the morning, and it
             # carries the kind — so the destination shows as needing a new
@@ -2243,6 +2260,7 @@ def run_job(argv, run):
 
     record = {
         "job": job_id, "status": status, "kind": kind, "repository": repository,
+        "last_complete": last_complete,
         "started": started, "finished": time.time(), "exit_code": code,
         "snapshot": (summary or {}).get("snapshot_id"),
         "files_new": (summary or {}).get("files_new"),
@@ -2263,8 +2281,8 @@ def run_job(argv, run):
             # that lapsed between the two calls is still worth a button.
             record["prune_kind"] = classify_run(fcode, fstderr)
             run["post"] = True
-            run_hook("post", hooks.get("post"), env)
             write_state(job_id, record)
+            run_hook("post", hooks.get("post"), env)
             die(3, "retention/prune failed after a successful backup", exit_code=fcode)
 
     # After the retention forget, deliberately: retention is the policy the user
@@ -2274,6 +2292,9 @@ def run_job(argv, run):
     guard_record = run_size_guard(plan.get("guard"), env, repo_id)
     if guard_record:
         record["size_guard"] = guard_record
+        if "interrupted" in guard_record:
+            # The guard caught the signal only to keep what it had measured.
+            raise Interrupted(guard_record["interrupted"])
         if guard_record["remaining"] > 0:
             # A distinct status, not "ok" and not "failed". The snapshot was
             # written, so the unit succeeds — but a repository still over its limit
@@ -2283,9 +2304,11 @@ def run_job(argv, run):
             # `unreadable`, while the shortfall has no other field the UI reads.
             record["status"] = "size-limit-exceeded"
 
+    # Before the post hook, which may read the record or outlive this process. A
+    # hook that fails is added to it in main().
     run["post"] = True
-    run_hook("post", hooks.get("post"), env)
     write_state(job_id, record)
+    run_hook("post", hooks.get("post"), env)
     if post_failures:
         # The snapshot is written and recorded, so this is not a backup failure —
         # but a container that did not come back up must not be reported as a

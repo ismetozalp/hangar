@@ -532,7 +532,7 @@
     // A run that WROTE something. 'prune-failed' is included deliberately: the
     // snapshot exists, so the destination accepted a write, which is exactly the
     // activity a provider's inactivity clock measures.
-    const WROTE = { ok: true, partial: true, 'prune-failed': true };
+    const WROTE = { ok: true, partial: true, 'prune-failed': true, 'hook-failed': true };
 
     // The last run hangar can honestly call a success.
     //

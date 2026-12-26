@@ -809,12 +809,15 @@ test('a SIGTERM while the guard is measuring ends the run cleanly, not in a trac
                 clearInterval(poll);
                 try {
                     assert.equal(signal, null, 'the helper was killed instead of unwinding');
-                    assert.equal(code, 0, 'a written snapshot was reported as a failure');
+                    assert.equal(code, 130, 'a stopped run was not reported as stopped');
                     assert.equal(/Traceback/.test(stderr), false, stderr);
                     const sp = path.join(host.dir, 'state', JOB.id + '.json');
                     const state = JSON.parse(fs.readFileSync(sp, 'utf8'));
                     assert.equal(state.snapshot, 'f'.repeat(63) + '0',
                         'the snapshot that was written is not in the record');
+                    assert.equal(state.status, 'prune-failed');
+                    assert.equal(state.prune_kind, 'CANCELLED');
+                    assert.equal(state.last_complete.snapshot, state.snapshot);
                     assert.match(state.size_guard.error, /interrupted by signal 15/);
                     assert.deepEqual(state.size_guard.forgotten, []);
                     resolve();
