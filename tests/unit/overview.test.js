@@ -2562,3 +2562,113 @@ test('a repository with a broken definition is never measured or cached', async 
     assert.deepEqual(store.reads, [], 'nor is a cache consulted for it');
     assert.deepEqual(store.writes, []);
 });
+
+// --- an automatic refresh must not blink ---------------------------------
+//
+// While a backup runs the screen re-reads itself every five seconds. Each pass
+// used to draw the repository rows without a size and fill them in again a
+// moment later, so "892.8 GiB in 6 snapshots" flashed to "0 B in 0" and back.
+
+function rememberedSizes(extra) {
+    return fakeDeps(Object.assign({
+        reposize: Object.assign({}, require('../../js/core/reposize.js'), {
+            read: async () => ({ size: 1000, snapshots: 6, at: Date.now() - 1000 }),
+            write: async () => null
+        })
+    }, extra));
+}
+
+// Every value the property is given, in order: a blink is a value that was only
+// there for a moment, so looking at the end result cannot find it.
+function record(target, key) {
+    const seen = [];
+    let value = target[key];
+    Object.defineProperty(target, key, {
+        configurable: true, enumerable: true,
+        get() { return value; },
+        set(v) { value = v; seen.push(key === 'totals' ? v.size : v); }
+    });
+    return seen;
+}
+
+test('a refresh keeps the known size on screen while it is read again', async () => {
+    const c = O.hangarOverview(rememberedSizes());
+    await c.refresh();
+    await c.sizesDone;
+    assert.equal(c.repos[0].snapshots, 6);
+    const measured = c.repos[0].measuredAtText;
+    assert.ok(measured);
+
+    const totals = record(c, 'totals');
+    await c.refresh();
+    assert.equal(c.repos[0].size, 1000, 'before the sizes have been read back');
+    assert.equal(c.repos[0].snapshots, 6);
+    assert.equal(c.repos[0].measuredAtText, measured);
+    await c.sizesDone;
+    assert.ok(totals.length > 0);
+    assert.ok(totals.every((n) => n === 1000), 'the total never drops: ' + totals);
+});
+
+test('a repository that now points somewhere else does not keep the old size', async () => {
+    let path = '/srv/backup';
+    let release;
+    let gate = null;
+    const base = rememberedSizes();
+    const read = base.reposize.read;
+    base.reposize.read = async (id) => { await gate; return read(id); };
+    base.config = Object.assign({}, base.config, {
+        readRepo: async () => ({ id: 'nas', kind: 'local', path: path })
+    });
+    const c = O.hangarOverview(base);
+    await c.refresh();
+    await c.sizesDone;
+    assert.equal(c.repos[0].size, 1000);
+    path = '/srv/elsewhere';
+    gate = new Promise((r) => { release = r; });
+    await c.refresh();
+    assert.equal(c.repos[0].size, null);
+    release();
+    await c.sizesDone;
+});
+
+test('an old size stays visible while a backup prevents measuring it again', async () => {
+    const c = O.hangarOverview(rememberedSizes({
+        reposize: Object.assign({}, require('../../js/core/reposize.js'), {
+            read: async () => ({ size: 1000, snapshots: 6, at: 1 }),
+            write: async () => null
+        })
+    }));
+    c.backupRunning = async () => true;
+    await c.refresh();
+    await c.sizesDone;
+    const sizing = record(c.repos[0], 'sizing');
+    await c.fillRepoSizes();
+    assert.ok(!sizing.includes(true), 'the placeholder must not flash over the size');
+    assert.equal(c.repos[0].size, 1000);
+});
+
+test('the automatic refresh does not flash the checking state', async () => {
+    const c = O.hangarOverview(rememberedSizes());
+    await c.refresh();
+    await c.sizesDone;
+    const loading = record(c, 'loading');
+    await c.autoRefresh();
+    await c.sizesDone;
+    assert.ok(!loading.includes(true));
+    await c.refresh();
+    await c.sizesDone;
+    assert.ok(loading.includes(true), 'a refresh somebody asked for still says so');
+});
+
+test('the automatic refresh stays out of the way of one already running', async () => {
+    const c = O.hangarOverview(rememberedSizes());
+    await c.refresh();
+    await c.sizesDone;
+    let reads = 0;
+    const real = c.loadJobs;
+    c.loadJobs = function () { reads++; return real.call(this); };
+    await Promise.all([c.refresh(), c.autoRefresh()]);
+    await Promise.all([c.autoRefresh(), c.autoRefresh()]);
+    await c.sizesDone;
+    assert.equal(reads, 2);
+});

@@ -965,6 +965,8 @@
             // ends is what replaces "Running now" with the actual result.
             _watch: null,
             _watchMs: 0,
+            // True while the timer's own refresh is reading.
+            _auto: false,
             // How many jobs there were last time, so the wait is the shape of
             // the answer rather than a guess. Two until we know better: enough
             // to read as a list, few enough not to promise jobs nobody has.
@@ -1010,7 +1012,7 @@
                 this._watch = null;
                 this._watchMs = 0;
                 if (!root.setInterval) return false;
-                this._watch = root.setInterval(() => { this.refresh(); }, wanted);
+                this._watch = root.setInterval(() => { this.autoRefresh(); }, wanted);
                 // A browser has no unref and does not need one; node does, and
                 // without it an idle screen's timer keeps a test runner alive
                 // for ever. Guarded rather than assumed either way.
@@ -1019,8 +1021,23 @@
                 return true;
             },
 
-            async refresh() {
-                this.loading = true;
+            // The timer's own refresh. It says nothing while it looks: nobody
+            // asked, and swapping the status badge for "Checking…" every five
+            // seconds of a backup is a blink, not feedback. It also stands
+            // aside for a refresh that is already under way.
+            async autoRefresh() {
+                if (this.loading || this._auto) return false;
+                this._auto = true;
+                try {
+                    await this.refresh(true);
+                } finally {
+                    this._auto = false;
+                }
+                return true;
+            },
+
+            async refresh(quiet) {
+                if (quiet !== true) this.loading = true;
                 this.error = null;
                 this.warnings = [];
                 this.now = Date.now();
@@ -1038,6 +1055,7 @@
                     // previous refresh are worse than none.
                     this.jobs = jobs;
                     this._lastCount = jobs.length;
+                    this.keepSizes(repos);
                     this.repos = repos;
                     this.totals = sumStats(repos);
                     this.overall = overallStatus(jobs);
@@ -1134,6 +1152,25 @@
                 return rows;
             },
 
+            // Carries the sizes already on screen over to freshly read rows, so a
+            // refresh does not blank a known number only to read it back a moment
+            // later. Only for the same definition: a repository that now points
+            // somewhere else must not wear the old one's size.
+            keepSizes(rows) {
+                const before = this.repos || [];
+                rows.forEach((row) => {
+                    if (row.error) return;
+                    const old = before.filter(function (r) { return r.id === row.id; })[0];
+                    if (!old || !isNum(old.size)) return;
+                    if (JSON.stringify(old.repo) !== JSON.stringify(row.repo)) return;
+                    row.size = old.size;
+                    row.sizeText = old.sizeText;
+                    row.snapshots = old.snapshots;
+                    row.files = old.files;
+                    this.setMeasuredAt(row, old.measuredAt);
+                });
+            },
+
             // The date on a size, stored and rendered in one place so a row can
             // never carry a timestamp its label disagrees with. Alpine renders
             // strings, not calls, so the text is computed here rather than in the
@@ -1197,6 +1234,9 @@
                         this.totals = sumStats(this.repos || []);
                     }
                     if (!force && !RS.isStale(cached, now, maxAge)) return;
+                    // Nothing can be measured during a backup, so do not cover a
+                    // size we have with a placeholder just to find that out.
+                    if (cached && await this.backupRunning()) return;
 
                     row.sizing = true;
                     try {
