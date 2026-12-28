@@ -53,6 +53,7 @@
     const Rclone = root.HangarRclone || (req ? req('../core/rclone.js') : null);
     const Secrets = root.HangarSecrets || (req ? req('../core/secrets.js') : null);
     const Prov = root.HangarProvision || (req ? req('../core/provision.js') : null);
+    const Config = root.HangarConfig || (req ? req('../core/config.js') : null);
 
     // ------------------------------------------------------------------ pure
 
@@ -559,8 +560,31 @@
         actionLabel: 'Install rclone'
     };
 
+    // A host-managed install provides its own tools: the dialog reports the
+    // absence and offers nothing, because the fix belongs to the host's
+    // configuration, not to this screen.
+    const MISSING_RCLONE_HOST = {
+        title: MISSING_RCLONE.title,
+        text: 'rclone is what actually talks to the cloud service — restic runs it for every ' +
+            'backup to this destination. The system has to provide it.'
+    };
+
     function missingRcloneMessage() {
         return { title: MISSING_RCLONE.title, text: MISSING_RCLONE.text, actionLabel: MISSING_RCLONE.actionLabel };
+    }
+
+    // The dialog is its own x-data scope and cannot see the app's settings, so it
+    // reads the one flag it needs from the config itself. Unreadable settings are
+    // not evidence of host management: the wizard degrades to the default and
+    // offers the installer, which then fails on its own merits.
+    async function readHostManaged() {
+        try {
+            if (!Config || typeof Config.readGlobal !== 'function') return false;
+            const g = await Config.readGlobal();
+            return !!(g && g.hostManaged === true);
+        } catch (e) {
+            return false;
+        }
     }
 
     function scrub(text) {
@@ -681,6 +705,9 @@
             // Assume present until told otherwise: a wizard that flashes "rclone
             // is missing" before the probe answers is worse than one that waits.
             rclone: { checked: false, present: true },
+            // Read from the config when the dialog opens: a host-managed install
+            // provides rclone itself, so the wizard offers no installer for it.
+            hostManaged: false,
 
             init() {
                 // Registered before the guard below, and separately from it: the
@@ -706,6 +733,9 @@
                 const o = (detail && typeof detail === 'object') ? detail : {};
                 this.reset();
                 this.existing = Array.isArray(o.existing) ? o.existing.map(trimmed) : [];
+                // Before the mode split: both modes can show the absent-rclone
+                // warning, and both must offer the same way out (or none).
+                this.hostManaged = await readHostManaged();
                 if (modeOf(o) === MODE.RECONNECT) return this.openReconnect(o);
                 showModal(MODAL_ID);
                 await this.checkRclone();
@@ -781,8 +811,11 @@
             },
 
             // hangar installs its own prerequisites; it never tells the user to run
-            // a package manager. provision-ui.js owns the whole flow.
+            // a package manager. provision-ui.js owns the whole flow. A host-managed
+            // install has no flow to own: the host provides rclone, and the guard
+            // behind the hidden button says so.
             installRclone() {
+                if (this.hostManaged) return false;
                 return dispatch(EVENT_PROVISION, PROVISION_TOOLS.slice());
             },
 
@@ -791,7 +824,9 @@
             },
 
             missingMessage() {
-                return missingRcloneMessage();
+                return this.hostManaged
+                    ? { title: MISSING_RCLONE_HOST.title, text: MISSING_RCLONE_HOST.text }
+                    : missingRcloneMessage();
             },
 
             // --- navigation ------------------------------------------------

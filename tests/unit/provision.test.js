@@ -611,6 +611,19 @@ test('toolsFor never mutates TOOLS or shares it with the caller', () => {
     assert.notEqual(P.toolsFor({}), P.TOOLS);
 });
 
+test('toolsFor narrows to the host tools when the host manages the install', () => {
+    // HOST_TOOLS is a subset of TOOLS in the documented order, so the probe
+    // keeps its install order.
+    assert.ok(P.HOST_TOOLS.every((t) => P.TOOLS.includes(t)));
+    assert.deepEqual(P.HOST_TOOLS, ['restic', 'rclone', 'fuse3']);
+    assert.deepEqual(P.toolsFor({ hostManaged: true }), P.HOST_TOOLS);
+    // Only an explicit true turns it on.
+    assert.deepEqual(P.toolsFor({ hostManaged: 'yes' }), P.TOOLS);
+    // It composes with rescueImages: the host filter runs last, so the
+    // host-managed scope does not depend on the other flag.
+    assert.deepEqual(P.toolsFor({ hostManaged: true, rescueImages: false }), P.HOST_TOOLS);
+});
+
 test('detectFamilyLive answers unknown instead of throwing without cockpit', async () => {
     assert.equal(await P.detectFamilyLive(), 'unknown');
 });

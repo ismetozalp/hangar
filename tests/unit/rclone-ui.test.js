@@ -574,6 +574,48 @@ test('an absent rclone is reported, and installing it is offered through hangar'
     });
 });
 
+test('a host-managed install is offered no installer for rclone', async () => {
+    const Config = require('../../js/core/config.js');
+    await withStubs([
+        [Config, 'readGlobal', () => Promise.resolve({ hostManaged: true })],
+        [Prov, 'probe', () => Promise.resolve({ present: false, ok: false })]
+    ], async () => {
+        await withEvents(async (seen) => {
+            const c = Ui.hangarRcloneUi();
+            await c.open({});
+            assert.equal(c.hostManaged, true);
+            // The absence is still reported — a host-managed machine with no
+            // rclone is a fault of its configuration, and the wizard says so.
+            assert.equal(c.missing(), true);
+            const m = c.missingMessage();
+            assert.match(m.title, /rclone is not installed/i);
+            assert.match(m.text, /system has to provide it/i);
+            assert.equal(m.actionLabel, undefined, 'there is no action to offer');
+            // And the guard behind the hidden button dispatches nothing.
+            assert.equal(c.installRclone(), false);
+            assert.deepEqual(seen, []);
+        });
+    });
+});
+
+test('an unreadable config does not turn the installer off', async () => {
+    const Config = require('../../js/core/config.js');
+    await withStubs([
+        [Config, 'readGlobal', () => Promise.reject(new Error('limited access'))],
+        [Prov, 'probe', () => Promise.resolve({ present: false, ok: false })]
+    ], async () => {
+        await withEvents(async (seen) => {
+            const c = Ui.hangarRcloneUi();
+            await c.open({});
+            // A refusal to read the settings is not evidence of host management:
+            // the wizard degrades to the default and offers the installer.
+            assert.equal(c.hostManaged, false);
+            assert.equal(c.installRclone(), true);
+            assert.deepEqual(seen, [{ type: 'hangar:provision', detail: ['rclone'] }]);
+        });
+    });
+});
+
 test('a probe that throws does not block the wizard on a guess', async () => {
     await withStubs([[Prov, 'probe', () => Promise.reject(new Error('bus is gone'))]], async () => {
         const c = Ui.hangarRcloneUi();
@@ -1840,7 +1882,11 @@ test('repair mode shows neither step until it knows which one is right', async (
     ], async () => {
         const c = Ui.hangarRcloneUi();
         const opening = c.open({ reauthorize: 'gdrive' });
-        await Promise.resolve();
+        // open() reads the host flag from the config before it looks at the
+        // remote, so the number of microtask turns is not the point — what
+        // matters is that every promise that CAN settle has, and the one that
+        // cannot (providerOfRemote) leaves neither step showing.
+        await new Promise((resolve) => setImmediate(resolve));
         assert.equal(c.at('authorize'), false);
         assert.equal(c.at('instructions'), false);
         assert.equal(c.reconnecting(), true, 'the dialog still says what it is for');

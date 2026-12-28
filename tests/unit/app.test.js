@@ -463,3 +463,37 @@ test('with the default settings every tab is offered, recovery included', async 
     assert.ok(app.tabs.some((t) => t.id === 'recovery'));
     assert.equal(app.tab, 'recovery', 'the deep link was ignored');
 });
+
+test('init reads hostManaged from the settings', async () => {
+    const managed = await initAppWith({ hostManaged: true });
+    assert.equal(managed.app.hostManaged, true);
+    const plain = await initAppWith({});
+    assert.equal(plain.app.hostManaged, false);
+});
+
+test('openProvision refuses on a host-managed install', () => {
+    const a = App.hangarApp();
+    a.hostManaged = true;
+    // No dispatchEvent stub installed: if the guard were missing, this would
+    // throw on the missing global instead of refusing.
+    assert.equal(a.openProvision(), false);
+
+    // And the control: with the flag off, the event goes out as before.
+    a.hostManaged = false;
+    const seen = [];
+    const saved = { CustomEvent: globalThis.CustomEvent, dispatchEvent: globalThis.dispatchEvent };
+    globalThis.CustomEvent = class {
+        constructor(name, opts) { this.type = name; this.detail = (opts || {}).detail; }
+    };
+    globalThis.dispatchEvent = (ev) => { seen.push(ev); return true; };
+    try {
+        a.openProvision();
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].type, 'hangar:provision');
+    } finally {
+        for (const [key, value] of Object.entries(saved)) {
+            if (value === undefined) delete globalThis[key];
+            else globalThis[key] = value;
+        }
+    }
+});

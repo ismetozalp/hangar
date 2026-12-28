@@ -81,10 +81,11 @@ test('the editable set matches the defaults core/config.js ships, minus the ones
     // `version` is a schema marker owned by core/config.js, not a preference.
     // `theme` IS a preference, but it is applied and written on click rather than
     // through the form — so it must not be a form field, or picking a colour would
-    // leave the screen claiming unsaved changes. `rescueImages` is a deployment
-    // choice set in the file, not a preference at all. The save still carries both
-    // through to disk untouched; they are just not the form's to edit.
-    const NOT_FORM_FIELDS = ['version', 'theme', 'rescueImages'];
+    // leave the screen claiming unsaved changes. `rescueImages` and `hostManaged`
+    // are deployment choices set in the file, not preferences at all. The save
+    // still carries them through to disk untouched; they are just not the form's
+    // to edit.
+    const NOT_FORM_FIELDS = ['version', 'theme', 'rescueImages', 'hostManaged'];
     const editable = Object.keys(DEFAULTS)
         .filter((k) => !NOT_FORM_FIELDS.includes(k)).sort();
     assert.deepEqual(UI.EDITABLE.slice().sort(), editable);
@@ -732,8 +733,8 @@ test('save() carries the keys the form does not edit through to disk', async () 
     const deps = stubDeps({
         config: {
             mergeGlobal: Config.mergeGlobal,
-            readGlobal: () => Promise.resolve(
-                Config.mergeGlobal({ mountRoot: '/srv/mnt', theme: 'nord', rescueImages: false })),
+            readGlobal: () => Promise.resolve(Config.mergeGlobal(
+                { mountRoot: '/srv/mnt', theme: 'nord', rescueImages: false, hostManaged: true })),
             writeGlobal: function (g) { written.push(g); return Promise.resolve(); }
         }
     });
@@ -745,8 +746,45 @@ test('save() carries the keys the form does not edit through to disk', async () 
     assert.equal(written.length, 1);
     assert.equal(written[0].theme, 'nord', 'the save reset the theme');
     assert.equal(written[0].rescueImages, false, 'the save reset the deployment flag');
+    assert.equal(written[0].hostManaged, true, 'the save reset the deployment flag');
     assert.equal(written[0].mountRoot, '/srv/mnt');
     assert.equal(written[0].notifyOnFailure, false);
+});
+
+test('load() reads hostManaged, and an unreadable config leaves it off', async () => {
+    const deps = stubDeps({
+        config: {
+            mergeGlobal: Config.mergeGlobal,
+            readGlobal: () => Promise.resolve(Config.mergeGlobal({ hostManaged: true })),
+            writeGlobal: () => Promise.resolve()
+        }
+    });
+    const c = UI.hangarSettingsUi(deps);
+    await c.load();
+    assert.equal(c.hostManaged, true);
+
+    const boom = Errors.create('GENERIC', 'Could not read /etc/hangar/config.json');
+    const broken = UI.hangarSettingsUi(stubDeps({
+        config: {
+            mergeGlobal: Config.mergeGlobal,
+            readGlobal: () => Promise.reject(boom),
+            writeGlobal: () => Promise.resolve()
+        }
+    }));
+    await broken.load();
+    assert.equal(broken.hostManaged, false);
+});
+
+test('the update fields are gated behind the hostManaged flag', () => {
+    // The fields stay in the template — a host that flips the flag back gets
+    // them without a release — but the screen must not render them when the
+    // host manages the updates.
+    assert.match(UI.TEMPLATE, /<template x-if="!hostManaged">/);
+    const gated = UI.TEMPLATE.slice(
+        UI.TEMPLATE.indexOf('<template x-if="!hostManaged">'),
+        UI.TEMPLATE.indexOf('</template>', UI.TEMPLATE.indexOf('hangar-update-startup')));
+    assert.match(gated, /hangar-update-repo/);
+    assert.match(gated, /hangar-update-startup/);
 });
 
 test('a failed write keeps the edit and surfaces the error with its action', async () => {

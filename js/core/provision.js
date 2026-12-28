@@ -50,6 +50,13 @@
     // discover it only when an update fails halfway.
     const TOOLS = ['restic', 'rclone', 'fuse3', 'rear', 'libvirt', 'unzip', 'curl'];
 
+    // What a host-managed install must provide: the tools hangar cannot do
+    // without. The others serve features hangar drives itself — rescue images
+    // (rear, libvirt) and its own update downloads (unzip, curl) — which a
+    // host-managed machine either provides along with everything else or has
+    // turned off.
+    const HOST_TOOLS = ['restic', 'rclone', 'fuse3'];
+
     const REQUIREMENTS = {
         restic: {
             tool: 'restic',
@@ -790,6 +797,10 @@
         // both belong to the Recovery screen and to nothing else.
         if (s.rescueImages === false)
             tools = tools.filter(function (t) { return t !== 'rear' && t !== 'libvirt'; });
+        // A host-managed install provides its own tools: hangar probes only
+        // for what it cannot do without and leaves the rest to the host.
+        if (s.hostManaged === true)
+            tools = tools.filter(function (t) { return HOST_TOOLS.indexOf(t) >= 0; });
         return tools;
     }
 
@@ -802,7 +813,7 @@
     }
 
     const HangarProvision = {
-        FAMILIES, TOOLS, METHOD, REQUIREMENTS, EPEL_ONLY, EPEL_PACKAGE, PACKAGE_MANAGER, BINARY_RELEASE, RECOMMENDED_VERSION, PK,
+        FAMILIES, TOOLS, HOST_TOOLS, METHOD, REQUIREMENTS, EPEL_ONLY, EPEL_PACKAGE, PACKAGE_MANAGER, BINARY_RELEASE, RECOMMENDED_VERSION, PK,
         packageManagerFor, manualCommand, packageKitPackageFor, packageKitCommand,
         manualInstructions,
         parseVersion, formatVersion, compareVersions, meetsMinimum,

@@ -53,6 +53,13 @@
         // screen. A deployment choice, so it lives in this file rather than in
         // the settings form.
         rescueImages: true,
+        // True when the host — not hangar — installs and updates hangar and its
+        // tools, from one reviewed configuration (a NixOS or similar appliance,
+        // for example). Then hangar never contacts GitHub, offers no installer
+        // and no update controls, and a missing tool is reported as a fault of
+        // the host's configuration rather than something hangar could fix. An
+        // integrator's choice set in this file, not a user preference.
+        hostManaged: false,
         // Self-update. This is hangar's own upstream, so a fresh install can offer
         // updates without being configured first. Note the consequence: the plugin
         // contacts api.github.com once on page load. Clearing this field disables
