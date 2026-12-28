@@ -78,6 +78,13 @@ test('rescueImages defaults to on, and a stored false survives the merge', () =>
     assert.equal(C.mergeGlobal({ rescueImages: null }).rescueImages, true);
 });
 
+test('hostManaged defaults to off, and a stored true survives the merge', () => {
+    assert.equal(C.DEFAULT_GLOBAL.hostManaged, false);
+    assert.equal(C.mergeGlobal({}).hostManaged, false);
+    assert.equal(C.mergeGlobal({ hostManaged: true }).hostManaged, true);
+    assert.equal(C.mergeGlobal({ hostManaged: null }).hostManaged, false);
+});
+
 test('mergeGlobal drops unknown keys written by a newer hangar', () => {
     const merged = C.mergeGlobal({ mountRoot: '/x', somethingNew: 'boom' });
     assert.equal(merged.mountRoot, '/x');

@@ -586,6 +586,10 @@
             loading: true,
             saving: false,
             saved: null,            // last known on-disk settings
+            // Read from the settings on load, never edited here: a host-managed
+            // install is updated by its host, so the update fields below are not
+            // the screen's to show.
+            hostManaged: false,
             form: formFromSettings(null),
             error: null,            // fatal load or save failure
             partial: null,          // non-fatal outcome — a warning, never a failure
@@ -657,6 +661,7 @@
                 try {
                     const settings = await D.config.readGlobal();
                     this.saved = settings;
+                    this.hostManaged = !!(settings && settings.hostManaged === true);
                     // Appearance lives outside `form`, so it is read straight from
                     // the loaded settings rather than through formFromSettings.
                     if (Themes) {
@@ -672,6 +677,7 @@
                     this.error = routed.error;
                     this.partial = routed.partial;
                     this.errorFrom = 'load';
+                    this.hostManaged = false;
                     this.saved = formFromSettings(null);
                     this.form = formFromSettings(null);
                 } finally {
@@ -977,6 +983,9 @@
         // --- updates ------------------------------------------------------
         // Left empty by default: with no repository set, hangar makes no outbound
         // requests of its own, which is the right default for a server tool.
+        // Hidden entirely on a host-managed install: the host updates hangar, so
+        // there is no repository to name and no check to schedule.
+        '    <template x-if="!hostManaged">',
         '    <div class="mb-3">',
         '      <label class="form-label" for="hangar-update-repo">Update repository</label>',
         '      <input class="form-control form-control-sm" id="hangar-update-repo" type="text"',
@@ -1008,6 +1017,7 @@
         '        <div class="invalid-feedback d-block" x-text="p"></div>',
         '      </template>',
         '    </div>',
+        '    </template>',
 
         '    <div class="d-flex align-items-center gap-2">',
         '      <button type="submit" class="btn btn-primary btn-sm" :disabled="!canSave()">Save</button>',

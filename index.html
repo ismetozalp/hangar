@@ -56,29 +56,36 @@
         <!-- One control with two jobs, like explorer's: it checks for an update when
              there is nothing to install, and opens the installer when there is. A
              separate "check" button would sit unused almost always.
-             A real <button>, not a clickable <span>, so it is keyboard-reachable. -->
+             A real <button>, not a clickable <span>, so it is keyboard-reachable.
+             A host-managed install is updated by its host: a plain version, and no
+             control to click at all. -->
         <button type="button"
                 :class="badgeClass()"
-                x-show="installedVersion || update.checking || update.error"
+                x-show="!hostManaged && (installedVersion || update.checking || update.error)"
                 :disabled="update.checking"
                 @click="onBadgeClick(settings)"
                 :title="badgeTitle()"
                 :aria-label="badgeTitle()"
                 x-text="updateBadgeLabel()"></button>
+        <span class="text-secondary small" x-show="hostManaged && installedVersion"
+              x-text="'v' + installedVersion"></span>
     </div>
 
     <!-- Body ------------------------------------------------------------ -->
     <div class="hangar-body">
 
         <!-- Prerequisites gate: hangar installs what it needs rather than telling
-             the user to run a package manager. Shown until restic is present. -->
+             the user to run a package manager. Shown until restic is present.
+             On a host-managed install the host provides the tools, so the banner
+             only reports a missing one and the Install button goes away. -->
         <div x-show="ready && missing.length" class="alert alert-warning">
             <div class="d-flex align-items-center gap-3">
                 <div class="flex-grow-1">
-                    <strong>Some tools are not installed yet.</strong>
+                    <strong x-text="hostManaged ? 'The system does not provide some tools.' : 'Some tools are not installed yet.'"></strong>
                     <div class="small" x-text="missingSummary()"></div>
                 </div>
-                <button class="btn btn-sm btn-primary" @click="openProvision()">Install</button>
+                <button class="btn btn-sm btn-primary" x-show="!hostManaged"
+                        @click="openProvision()">Install</button>
             </div>
         </div>
 

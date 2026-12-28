@@ -43,6 +43,12 @@
             settings: null,
             error: null,
 
+            // Set from the settings in init(): true when the host — not hangar —
+            // installs and updates hangar and its tools. The page binds to it to
+            // take away the update badge, the installer button and the update
+            // settings, and openProvision refuses to dispatch behind it.
+            hostManaged: false,
+
             // Cockpit runs every page with limited access until the user turns
             // administrative access on, and hangar's entire configuration lives
             // in root-owned /etc/hangar. Without this the refusal was invisible:
@@ -153,6 +159,7 @@
                     // Before the reveal, so no frame is ever painted with a tab
                     // the settings have already turned off.
                     this.tabs = tabsFor(this.settings);
+                    this.hostManaged = !!(this.settings && this.settings.hostManaged === true);
                     this.applyTheme();
                     this._watchSystemTheme();
                 } finally {
@@ -241,6 +248,10 @@
             },
 
             openProvision() {
+                // The banner hides the button when the host manages the tools;
+                // this is the guard behind it, so a stale click or a dispatched
+                // event cannot open an installer the host has taken away.
+                if (this.hostManaged) return false;
                 root.dispatchEvent(new CustomEvent('hangar:provision', { detail: this.missing }));
             }
         });

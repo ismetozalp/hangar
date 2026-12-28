@@ -211,6 +211,21 @@ test('initUpdate skips the check when it would be pointless', async () => {
     }
 });
 
+test('a host-managed install contacts nothing, even with a repository configured', async () => {
+    // The host updates hangar from a reviewed configuration. The startup check
+    // must not run whatever updateRepo says, or the page would phone home on
+    // a machine whose integrator asked for no outbound requests.
+    const c = U.hangarUpdateUi();
+    let called = false;
+    c.checkForUpdate = async () => { called = true; };
+    c.readInstalledVersion = async () => '1.0.0';
+    await c.initUpdate({ hostManaged: true, updateCheckOnStartup: true,
+        updateRepo: 'appuser/hangar' });
+    assert.equal(called, false, 'a host-managed install must not contact GitHub');
+    // The version is read from the same origin, and the page still shows it.
+    assert.equal(c.installedVersion, '1.0.0');
+});
+
 test('initUpdate always records the installed version', async () => {
     const c = U.hangarUpdateUi();
     c.readInstalledVersion = async () => '1.2.3';

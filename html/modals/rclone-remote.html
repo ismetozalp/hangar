@@ -51,12 +51,15 @@
                 <!-- rclone absent ------------------------------------------
                      restic runs rclone for every backup to this destination, so
                      without it the remote would be created and then never work.
-                     hangar installs it rather than naming a package manager. -->
+                     hangar installs it rather than naming a package manager —
+                     except on a host-managed install, where the host provides it
+                     and the dialog only reports. -->
                 <template x-if="missing()">
                     <div class="alert alert-warning" role="alert">
                         <strong x-text="missingMessage().title"></strong>
                         <div class="small mt-1" x-text="missingMessage().text"></div>
                         <button type="button" class="btn btn-sm btn-primary mt-2"
+                                x-show="!hostManaged"
                                 @click="installRclone()"
                                 x-text="missingMessage().actionLabel"></button>
                     </div>

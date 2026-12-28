@@ -112,6 +112,11 @@
 
             async initUpdate(settings) {
                 this.installedVersion = await this.readInstalledVersion();
+                // A host-managed install is updated by its host, from a reviewed
+                // configuration. Nothing here may contact GitHub; the page hides
+                // the badge and the update settings, and the version above — read
+                // from the same origin — is all it shows.
+                if (settings && settings.hostManaged === true) return;
                 this.updateRepo = (settings && settings.updateRepo) || '';
                 // settings must be forwarded: checkForUpdate reads the repository from
                 // it, and without it the check silently resolves to "no repository
