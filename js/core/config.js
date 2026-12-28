@@ -124,9 +124,9 @@
         return e;
     }
 
-    async function readJson(path, fallback) {
+    async function readJson(path, fallback, opts) {
         try {
-            const text = await file(path).read();
+            const text = await file(path, opts).read();
             if (text === null || text === '') return fallback === undefined ? null : fallback;
             return JSON.parse(text);
         } catch (e) {
@@ -137,6 +137,20 @@
             if (isAccessDenied(e)) throw adminRequired(path);
             if (fallback !== undefined) return fallback;
             throw E.create('GENERIC', 'Could not read ' + path, { error: String(e) });
+        }
+    }
+
+    // config.json holds no secret and is world-readable, so a refused privileged
+    // read is not the end of it. Falling back to the defaults here would switch
+    // off flags like hostManaged for everyone who opens the page with limited
+    // access, which is how Cockpit starts. Only if the plain read is refused too
+    // is the caller told that administrative access is needed.
+    async function readGlobalFile() {
+        try {
+            return await readJson(globalPath(), {});
+        } catch (e) {
+            if (!e || e.kind !== 'ADMIN_REQUIRED') throw e;
+            return readJson(globalPath(), {}, { superuser: null });
         }
     }
 
@@ -230,7 +244,7 @@
         readJob:    function (id) { return readJson(jobPath(id)); },
         writeJob:   function (j) { return writeJson(jobPath(j.id), j); },
         readState:  function (id) { return readJson(statePath(id), null); },
-        readGlobal: async function () { return mergeGlobal(await readJson(globalPath(), {})); },
+        readGlobal: async function () { return mergeGlobal(await readGlobalFile()); },
         writeGlobal: function (g) { return writeJson(globalPath(), mergeGlobal(g)); }
     };
 

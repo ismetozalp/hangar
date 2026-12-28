@@ -474,6 +474,10 @@ keys are deployment choices, read when the page loads:
   and no update controls, and a missing tool is reported as a fault of the
   host's configuration rather than something hangar could fix.
 
+Keep the file world-readable (mode `0644`, as hangar writes it): it holds no
+secret, and Cockpit pages start with limited access, where a file only root can
+read leaves hangar on its defaults. It then skips the update check at startup.
+
 ---
 
 ## Why restic

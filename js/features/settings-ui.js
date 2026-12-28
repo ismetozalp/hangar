@@ -224,6 +224,9 @@
         };
     }
 
+    // The fields a host-managed install does not show.
+    const UPDATE_FIELDS = ['updateRepo', 'updateCheckOnStartup'];
+
     // The flat list, in field order. Empty means the form can be saved.
     function validateSettings(form) {
         const byField = fieldProblems(form);
@@ -617,6 +620,15 @@
 
             isTheme(id) { return this.theme === id; },
 
+            // Catches up with a theme another tab picked, so the page and the
+            // file do not disagree after a save.
+            showTheme(id) {
+                if (!Themes || !Themes.isValid(id) || id === this.theme) return;
+                this.theme = id;
+                if (root.dispatchEvent && typeof root.CustomEvent === 'function')
+                    root.dispatchEvent(new root.CustomEvent('hangar:theme', { detail: id }));
+            },
+
             async pickTheme(id) {
                 if (!Themes || !Themes.isValid(id) || id === this.theme) return false;
                 const previous = this.theme;
@@ -630,10 +642,12 @@
                 }
 
                 try {
-                    const current = this.saved || (await D.config.readGlobal());
-                    const next = Object.assign({}, current, { theme: id });
-                    await D.config.writeGlobal(next);
-                    this.saved = next;
+                    // Over what is on disk now, not what was there when this tab
+                    // loaded: another tab may have saved settings since. `saved`
+                    // only learns the theme, so the form stays as it was.
+                    const current = await D.config.readGlobal();
+                    await D.config.writeGlobal(Object.assign({}, current, { theme: id }));
+                    this.saved = Object.assign({}, this.saved || current, { theme: id });
                     return true;
                 } catch (e) {
                     // The palette is already applied, so say plainly that only the
@@ -687,7 +701,15 @@
 
             // --- derived -------------------------------------------------
 
-            problems() { return validateSettings(this.form); },
+            // A field that is not shown cannot be corrected, so it must not hold
+            // up a save either: a host-managed install hides the update fields.
+            problems() {
+                const byField = fieldProblems(this.form);
+                const managed = this.hostManaged;
+                return EDITABLE.reduce(function (out, name) {
+                    return managed && UPDATE_FIELDS.indexOf(name) >= 0 ? out : out.concat(byField[name]);
+                }, []);
+            },
             problemsFor(name) { return fieldProblems(this.form)[name] || []; },
             hasProblem(name) { return this.problemsFor(name).length > 0; },
             dirty() { return isDirty(this.form, this.saved); },
@@ -730,15 +752,20 @@
                     // /etc/hangar/config.json — the theme, and deployment flags
                     // like rescueImages — must survive the save: writeGlobal()
                     // merges over the defaults, so a key missing here would be
-                    // reset to its default on every save. Merge over what is on
-                    // disk, then overwrite with the validated form.
-                    const next = Object.assign({}, D.config.mergeGlobal(this.saved),
-                        settingsFromForm(this.form));
+                    // reset to its default on every save. Read again rather than
+                    // taken from `saved`, because another tab may have written
+                    // since, and only the fields edited here go on top.
+                    const next = Object.assign({}, D.config.mergeGlobal(await D.config.readGlobal()));
+                    const edited = settingsFromForm(this.form);
+                    changedFields(this.form, this.saved).forEach(function (name) {
+                        next[name] = edited[name];
+                    });
                     await D.config.writeGlobal(next);
                     // Re-derive from mergeGlobal rather than trusting the form, so
                     // what the screen shows is what a reader of the file would get.
                     this.saved = D.config.mergeGlobal(next);
                     this.form = formFromSettings(this.saved);
+                    this.showTheme(this.saved.theme);
                     this.savedAt = nowText();
                     // The report quotes the settings, so it is stale the moment
                     // they change.

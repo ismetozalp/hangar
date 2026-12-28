@@ -228,3 +228,44 @@ test('the refusal carries a kind of its own, and says what to do about it', () =
     assert.match(e.message, /\/etc\/hangar\/repos/);
     assert.match(e.message, /administrative access/i);
 });
+
+// config.json is world-readable and holds no secret. With limited access the
+// privileged read is refused, and answering with the defaults there would turn a
+// deployment flag off: a host-managed machine would contact GitHub after all.
+function withFile(read, fn) {
+    const saved = globalThis.cockpit;
+    const asked = [];
+    globalThis.cockpit = { file: (path, opts) => ({
+        read: async () => { asked.push((opts && opts.superuser) || null); return read(opts || {}); }
+    }) };
+    return Promise.resolve().then(() => fn(asked)).finally(() => {
+        if (saved === undefined) delete globalThis.cockpit; else globalThis.cockpit = saved;
+    });
+}
+
+test('the settings are still read when Cockpit has limited access', () => withFile((opts) => {
+    if (opts.superuser) throw { problem: 'access-denied' };
+    return '{"hostManaged": true, "theme": "nord"}';
+}, async () => {
+    const g = await C.readGlobal();
+    assert.equal(g.hostManaged, true);
+    assert.equal(g.theme, 'nord');
+}));
+
+test('settings nobody may read are reported, not replaced by the defaults', () => withFile(() => {
+    throw { problem: 'access-denied' };
+}, async () => {
+    await assert.rejects(C.readGlobal(), (e) => e.kind === 'ADMIN_REQUIRED');
+}));
+
+test('with administrative access the settings are read once', () => withFile(() => '{}', async (asked) => {
+    await C.readGlobal();
+    assert.deepEqual(asked, ['require']);
+}));
+
+test('a repository is not looked for without privileges', () => withFile(() => {
+    throw { problem: 'access-denied' };
+}, async (asked) => {
+    await assert.rejects(C.readRepo('nas'), (e) => e.kind === 'ADMIN_REQUIRED');
+    assert.deepEqual(asked, ['require']);
+}));

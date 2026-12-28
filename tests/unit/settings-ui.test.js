@@ -1325,16 +1325,17 @@ test('the remediation button retries the save, and does not reload over the edit
     // The bug this pins: wiring the action to load() discarded everything the
     // user had typed, while the button claimed to be freeing space.
     const write = flaky(Errors.create('NO_SPACE', 'no space left on device'));
-    let reads = 0;
     const c = UI.hangarSettingsUi(stubDeps({
         config: {
             mergeGlobal: Config.mergeGlobal,
-            readGlobal: () => { reads++; return Promise.resolve(Config.mergeGlobal({})); },
+            readGlobal: () => Promise.resolve(Config.mergeGlobal({})),
             writeGlobal: write.fn
         }
     }));
     await c.load();
-    assert.equal(reads, 1);
+    // A save reads the file to merge over it, so counting reads proves nothing.
+    // What must not happen is a load(), which replaces the form.
+    c.load = () => assert.fail('retrying a save must not reload the form');
 
     c.form.mountRoot = '/srv/mnt';
     c.form.mountIdleTimeoutSec = 1800;
@@ -1343,7 +1344,6 @@ test('the remediation button retries the save, and does not reload over the edit
 
     write.disarm();
     assert.equal(await c.remediate(), true);
-    assert.equal(reads, 1, 'remediating a failed save must not re-read the config');
     assert.equal(c.form.mountRoot, '/srv/mnt');
     assert.equal(c.form.mountIdleTimeoutSec, 1800);
     assert.equal(c.error, null);
@@ -1653,4 +1653,74 @@ test('an unparseable interval blocks the save rather than being written as zero'
     assert.equal(c.hasProblem('repoSizeMaxAgeHours'), true);
     assert.equal(await c.save(), false);
     assert.deepEqual(deps.written, []);
+});
+
+// ------------------------------------------------ two tabs, one settings file
+
+// The real file, as far as these screens can tell: what one writes, the other reads.
+function sharedDisk(initial) {
+    const disk = { value: Config.mergeGlobal(initial) };
+    disk.open = async () => {
+        const c = UI.hangarSettingsUi(stubDeps({ config: {
+            mergeGlobal: Config.mergeGlobal,
+            readGlobal: async () => Config.mergeGlobal(disk.value),
+            writeGlobal: async (g) => { disk.value = Config.mergeGlobal(g); }
+        } }));
+        await c.load();
+        return c;
+    };
+    return disk;
+}
+
+test('saving keeps a theme picked in another tab', async () => {
+    const disk = sharedDisk({ theme: 'nord' });
+    const a = await disk.open();
+    const b = await disk.open();
+    assert.equal(await b.pickTheme('dracula'), true);
+    a.form.notifyOnFailure = false;
+    assert.equal(await a.save(), true);
+    assert.equal(disk.value.theme, 'dracula');
+    assert.equal(disk.value.notifyOnFailure, false);
+    assert.equal(a.theme, 'dracula', 'and this tab knows about it');
+});
+
+test('picking a theme keeps settings saved in another tab', async () => {
+    const disk = sharedDisk({ mountRoot: '/srv/a' });
+    const a = await disk.open();
+    const b = await disk.open();
+    b.form.mountRoot = '/srv/b';
+    assert.equal(await b.save(), true);
+    assert.equal(await a.pickTheme('nord'), true);
+    assert.equal(disk.value.mountRoot, '/srv/b');
+    assert.equal(disk.value.theme, 'nord');
+    assert.equal(a.dirty(), false, 'nobody edited the form in this tab');
+});
+
+test('saving writes only what was edited here', async () => {
+    const disk = sharedDisk({ mountRoot: '/srv/a' });
+    const a = await disk.open();
+    const b = await disk.open();
+    b.form.mountRoot = '/srv/b';
+    await b.save();
+    a.form.notifyOnFailure = false;
+    await a.save();
+    assert.equal(disk.value.mountRoot, '/srv/b');
+    assert.equal(a.form.mountRoot, '/srv/b');
+    assert.equal(a.dirty(), false);
+});
+
+test('hidden update fields cannot block a save on a host-managed install', async () => {
+    const disk = sharedDisk({ hostManaged: true, updateRepo: 'not a repository' });
+    const c = await disk.open();
+    c.form.notifyOnFailure = false;
+    assert.deepEqual(c.problems(), []);
+    assert.equal(c.canSave(), true);
+    assert.equal(await c.save(), true);
+    assert.equal(disk.value.notifyOnFailure, false);
+    assert.equal(disk.value.updateRepo, 'not a repository', 'left as it was found');
+    c.form.mountRoot = 'relative';
+    assert.equal(c.canSave(), false, 'a visible field still counts');
+
+    const plain = await sharedDisk({ updateRepo: 'not a repository' }).open();
+    assert.equal(plain.problems().length, 1, 'and it is still checked where it is shown');
 });

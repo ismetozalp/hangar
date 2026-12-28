@@ -415,6 +415,47 @@ async function main() {
             await ctx.close();
         }
 
+        // ---- a machine its host manages, opened with limited access
+        //
+        // Limited access is how Cockpit starts, and it used to make the page fall
+        // back to its defaults: installer, Recovery tab, GitHub and all.
+        for (const limited of [false, true]) {
+            const how = limited ? 'with limited access' : 'with administrative access';
+            const release = JSON.stringify({ tag_name: 'v9.9.9', assets: [] }) + '\n200';
+            const spawn = Object.assign({}, DEFAULT_STUB.spawn, { 'api.github.com': release });
+            delete spawn['rclone --version'];
+            const { ctx, page, consoleErrors } = await open(browser, {
+                limited: limited, spawn: spawn,
+                files: Object.assign({}, DEFAULT_STUB.files, {
+                    '/etc/hangar/config.json': JSON.stringify({ hostManaged: true, rescueImages: false })
+                })
+            });
+
+            await check(`a host-managed page never contacts GitHub, ${how}`, async () => {
+                await page.waitForTimeout(600);
+                const gh = await page.evaluate(() => window.__hangarStub.calls
+                    .filter((c) => c.kind === 'spawn' && /github/.test(c.argv.join(' '))).length);
+                assertEqual(gh, 0, 'GitHub was contacted');
+                assertEqual(await page.isVisible('button:has-text("Update to")'), false, 'an update was offered');
+            });
+
+            await check(`it reports a missing tool without offering to install it, ${how}`, async () => {
+                await page.waitForSelector('text=The system does not provide some tools.', { timeout: 5000 });
+                assertEqual(await page.isVisible('button:text-is("Install")'), false, 'Install is offered');
+            });
+
+            await check(`the Recovery tab is gone and Settings hides the update fields, ${how}`, async () => {
+                assertEqual(await page.locator('.nav-pills .nav-link:text-is("Recovery")').count(), 0, 'Recovery tab');
+                await page.click('.nav-pills .nav-link:text-is("Settings")');
+                await page.waitForSelector('text=Notify', { timeout: 5000 });
+                assertEqual(await page.locator('#hangar-update-repo').count(), 0, 'update field');
+                const bad = consoleErrors.filter((e) => !/no stub for/.test(e));
+                assertEqual(bad.length, 0, `console errors: ${JSON.stringify(bad)}`);
+            });
+
+            await ctx.close();
+        }
+
 
         // ---- modal sizing, in its own context
         //

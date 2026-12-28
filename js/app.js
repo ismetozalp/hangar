@@ -154,7 +154,11 @@
                     } catch (e) {
                         // A missing/unreadable global config is not fatal — defaults are
                         // sufficient to render the UI and let the user fix things.
-                        this.settings = Config ? Config.mergeGlobal({}) : null;
+                        // Except for contacting GitHub: the file that could not be
+                        // read may be the one that forbids it.
+                        this.settings = Config
+                            ? Object.assign(Config.mergeGlobal({}), { updateCheckOnStartup: false })
+                            : null;
                     }
                     // Before the reveal, so no frame is ever painted with a tab
                     // the settings have already turned off.

@@ -45,10 +45,17 @@
         return p;
     }
 
-    function file(path) {
+    // cfg.limited stands for Cockpit without administrative access: anything
+    // that asks for it is refused, and a plain read still works.
+    function file(path, opts) {
         return {
             read: function () {
                 cfg.calls.push({ kind: 'read', path: path });
+                if (cfg.limited && opts && opts.superuser) {
+                    const e = new Error('Not permitted to perform this action.');
+                    e.problem = 'access-denied';
+                    return Promise.reject(e);
+                }
                 const v = cfg.files[path];
                 return Promise.resolve(v === undefined ? null : v);
             },

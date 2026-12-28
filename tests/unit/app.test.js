@@ -497,3 +497,31 @@ test('openProvision refuses on a host-managed install', () => {
         }
     }
 });
+
+test('settings that cannot be read do not start an update check', async () => {
+    const saved = {};
+    const names = ['document', 'HangarConfig', 'addEventListener', 'location'];
+    names.forEach((n) => { saved[n] = globalThis[n]; });
+    globalThis.document = undefined;
+    globalThis.location = undefined;
+    globalThis.addEventListener = () => {};
+    globalThis.HangarConfig = Object.assign({}, require('../../js/core/config.js'), {
+        readGlobal: async () => { throw new Error('refused'); }
+    });
+    let given = null;
+    try {
+        const app = App.hangarApp();
+        app.$nextTick = (cb) => cb();
+        app.checkAdminAccess = async () => {};
+        app.refreshMissing = async () => {};
+        app.initUpdate = async (s) => { given = s; };
+        await app.init();
+    } finally {
+        names.forEach((n) => {
+            if (saved[n] === undefined) delete globalThis[n]; else globalThis[n] = saved[n];
+        });
+    }
+    // The file may say the host manages updates; not knowing is not permission.
+    assert.equal(given.updateCheckOnStartup, false);
+    assert.equal(given.updateRepo, 'ismetozalp/hangar', 'checking by hand still works');
+});
