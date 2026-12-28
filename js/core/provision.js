@@ -778,6 +778,21 @@
         return Promise.all(list.map(probe));
     }
 
+    // The tools the enabled features need. probeAll() without a list probes all
+    // of TOOLS, which is right for the diagnostics inventory; the prerequisite
+    // banner asks here instead, so a machine that turned a feature off in
+    // /etc/hangar/config.json is not told the tools only that feature uses are
+    // missing. Pure: the settings object decides, nothing is probed.
+    function toolsFor(settings) {
+        const s = (settings && typeof settings === 'object') ? settings : {};
+        let tools = TOOLS.slice();
+        // ReaR builds the rescue image and libvirt boots it for the drill —
+        // both belong to the Recovery screen and to nothing else.
+        if (s.rescueImages === false)
+            tools = tools.filter(function (t) { return t !== 'rear' && t !== 'libvirt'; });
+        return tools;
+    }
+
     // Impure. /etc/os-release is world-readable, so no superuser is needed.
     function detectFamilyLive() {
         if (!hasCockpit('file')) return Promise.resolve('unknown');
@@ -796,7 +811,7 @@
         normalizeArch, binaryFallbackFor,
         evaluateProbe, missingFrom,
         resolveFilter, classifyPackageKitError,
-        probe, probeAll, detectFamilyLive, resolvePackages, installPackages, installStep,
+        probe, probeAll, toolsFor, detectFamilyLive, resolvePackages, installPackages, installStep,
         packageKitAvailable
     };
     root.HangarProvision = HangarProvision;

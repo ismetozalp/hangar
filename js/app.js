@@ -15,6 +15,15 @@
         { id: 'settings',  label: 'Settings' }
     ];
 
+    // The tabs a settings object offers. Pure, and exported for the tests: a
+    // machine that set rescueImages to false — it cannot build or boot a rescue
+    // image — is not shown a Recovery tab that could only fail on it.
+    function tabsFor(settings) {
+        if (settings && settings.rescueImages === false)
+            return TABS.filter(function (t) { return t.id !== 'recovery'; });
+        return TABS.slice();
+    }
+
     function hangarApp() {
         // Self-update state and methods are spread in rather than nested, so the
         // version badge in index.html can bind to `update`/`installedVersion`
@@ -141,6 +150,9 @@
                         // sufficient to render the UI and let the user fix things.
                         this.settings = Config ? Config.mergeGlobal({}) : null;
                     }
+                    // Before the reveal, so no frame is ever painted with a tab
+                    // the settings have already turned off.
+                    this.tabs = tabsFor(this.settings);
                     this.applyTheme();
                     this._watchSystemTheme();
                 } finally {
@@ -175,7 +187,9 @@
 
                 root.addEventListener('hangar:go', (ev) => {
                     const to = ev && ev.detail && ev.detail.tab;
-                    if (to && TABS.some(function (t) { return t.id === to; })) this.tab = to;
+                    // this.tabs, not TABS: a tab the settings turned off must not
+                    // be reachable by an event or a deep link either.
+                    if (to && this.tabs.some(function (t) { return t.id === to; })) this.tab = to;
                 });
 
                 // Deliberately after the prerequisite probe and never blocking on it:
@@ -187,9 +201,10 @@
                 this.ready = true;
 
                 // Deep-link support: cockpit passes the fragment through, so
-                // #/logbook lands straight on the Logbook.
+                // #/logbook lands straight on the Logbook. A tab the settings
+                // turned off is not a destination.
                 const frag = (root.location && root.location.hash || '').replace(/^#\/?/, '');
-                if (frag && TABS.some(function (t) { return t.id === frag; })) this.tab = frag;
+                if (frag && this.tabs.some(function (t) { return t.id === frag; })) this.tab = frag;
             },
 
             // Ask the system what is still missing. Called at load and again after
@@ -199,9 +214,11 @@
                 if (!P || typeof P.probeAll !== 'function') { this.missing = []; return this.missing; }
                 try {
                     // probe() takes a single tool; probeAll()/missingFrom() is the pair
-                    // that answers "what is still needed". missingFrom returns tool
+                    // that answers "what is still needed". The scope comes from the
+                    // settings, so the tools of a feature the machine turned off are
+                    // not reported as missing. missingFrom returns tool
                     // NAMES, so pair each with the reason the UI shows the user.
-                    const results = await P.probeAll();
+                    const results = await P.probeAll(P.toolsFor(this.settings));
                     this.missing = P.missingFrom(results).map(function (tool) {
                         let reason = '';
                         try { reason = P.requirementFor(tool).reason || ''; } catch (e) { /* unknown tool */ }
@@ -515,5 +532,5 @@
         { confirmDialog, passwordDialog });
     if (typeof module !== 'undefined' && module.exports)
         module.exports = { hangarApp, hangarConfirm, hangarPassword, confirmDialog,
-            passwordDialog, TABS, selectNeedsSync };
+            passwordDialog, TABS, tabsFor, selectNeedsSync };
 })(typeof window !== 'undefined' ? window : globalThis);

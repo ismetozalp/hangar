@@ -10,6 +10,9 @@ const assert = require('node:assert/strict');
 // app.js reaches for `root.document` and `root.bootstrap` only inside handlers, so
 // it loads fine under node. Confirm that, since it is the reason these tests exist.
 const App = require('../../js/app.js');
+// The real toolsFor, so the probe-scope tests below check the shipped decision
+// and not a copy of it.
+const Prov = require('../../js/core/provision.js');
 
 test('module loads with no DOM present', () => {
     assert.equal(typeof App.hangarApp, 'function');
@@ -23,6 +26,16 @@ test('tabs cover every screen the plugin ships', () => {
     for (const t of App.TABS) {
         assert.ok(t.label && typeof t.label === 'string', `${t.id} has no label`);
     }
+});
+
+test('tabsFor hides the Recovery tab when rescue images are off', () => {
+    const full = ['overview', 'repos', 'jobs', 'logbook', 'recovery', 'settings'];
+    const ids = (s) => App.tabsFor(s).map((t) => t.id);
+    // Defaults and anything unusable as settings: every tab.
+    for (const s of [null, undefined, {}, { rescueImages: true }, { rescueImages: 'no' }])
+        assert.deepEqual(ids(s), full, JSON.stringify(s));
+    assert.deepEqual(ids({ rescueImages: false }),
+        ['overview', 'repos', 'jobs', 'logbook', 'settings']);
 });
 
 test('no tab is labelled "Time Machine"', () => {
@@ -141,6 +154,7 @@ test('confirm dialog resolves true and drops its resolver', () => {
 function stubProvision(missingTools) {
     return {
         probeAll: async () => missingTools.map((t) => ({ tool: t, present: false, ok: false })),
+        toolsFor: Prov.toolsFor,
         missingFrom: (results) => results.map((r) => r.tool),
         requirementFor: (t) => ({ tool: t, reason: `${t} is needed.` })
     };
@@ -192,11 +206,33 @@ test('refreshMissing degrades quietly when provisioning is unavailable', async (
     assert.deepEqual(a.missing, []);
 });
 
+test('the banner probes only the tools the settings enable', async () => {
+    // A machine that turned rescue images off must not be told rear and libvirt
+    // are missing: it cannot install them and does not need them.
+    const a = App.hangarApp();
+    let seen = null;
+    globalThis.HangarProvision = {
+        probeAll: async (tools) => { seen = tools; return []; },
+        toolsFor: Prov.toolsFor,
+        missingFrom: () => [],
+        requirementFor: () => ({})
+    };
+    try {
+        a.settings = { rescueImages: false };
+        await a.refreshMissing();
+        assert.deepEqual(seen, ['restic', 'rclone', 'fuse3', 'unzip', 'curl']);
+        a.settings = null;
+        await a.refreshMissing();
+        assert.deepEqual(seen, Prov.TOOLS);
+    } finally { delete globalThis.HangarProvision; }
+});
+
 test('a probe that rejects is reported and does not leave a stale list', async () => {
     const a = App.hangarApp();
     a.missing = [{ tool: 'rclone', reason: 'x' }];
     globalThis.HangarProvision = {
         probeAll: async () => { throw new Error('bridge gone'); },
+        toolsFor: Prov.toolsFor,
         missingFrom: () => [], requirementFor: () => ({})
     };
     try {
@@ -364,4 +400,66 @@ test('init lifts the startup gate even when HangarConfig is unavailable', async 
             else globalThis[key] = value;
         }
     }
+});
+
+// --- the settings decide which tabs exist ----------------------------------
+
+async function initAppWith(settings, hash) {
+    const saved = {
+        document: globalThis.document,
+        matchMedia: globalThis.matchMedia,
+        HangarThemes: globalThis.HangarThemes,
+        HangarConfig: globalThis.HangarConfig,
+        addEventListener: globalThis.addEventListener,
+        location: globalThis.location
+    };
+    const removed = [];
+    const listeners = {};
+    globalThis.document = { documentElement: {
+        setAttribute: () => {},
+        classList: { remove: (c) => removed.push(c) }
+    } };
+    globalThis.matchMedia = () => ({ matches: false, addEventListener: () => {}, addListener: () => {} });
+    globalThis.HangarThemes = { DEFAULT_THEME: 'system', resolve: () => ({ attr: 'light' }) };
+    globalThis.HangarConfig = {
+        readGlobal: async () => settings,
+        mergeGlobal: (s) => Object.assign({}, settings, s || {}),
+        listRepos: async () => []
+    };
+    globalThis.addEventListener = (name, fn) => { (listeners[name] = listeners[name] || []).push(fn); };
+    globalThis.location = hash === undefined ? undefined : { hash };
+    try {
+        const app = App.hangarApp();
+        app.$nextTick = (cb) => cb();
+        app.checkAdminAccess = async () => {};
+        app.refreshMissing = async () => {};
+        app.initUpdate = async () => {};
+        await app.init();
+        return { app, listeners, removed };
+    } finally {
+        for (const [key, value] of Object.entries(saved)) {
+            if (value === undefined) delete globalThis[key];
+            else globalThis[key] = value;
+        }
+    }
+}
+
+test('a machine with rescue images off is not offered the Recovery tab', async () => {
+    const { app, listeners, removed } = await initAppWith(
+        { rescueImages: false }, '#/recovery');
+    assert.deepEqual(removed, ['hangar-loading']);
+    assert.ok(!app.tabs.some((t) => t.id === 'recovery'), 'the tab is still offered');
+    // Neither a deep link nor an event reaches a tab that does not exist…
+    assert.equal(app.tab, 'overview');
+    (listeners['hangar:go'] || []).forEach((fn) => fn({ detail: { tab: 'recovery' } }));
+    assert.equal(app.tab, 'overview');
+    // …while the tabs that remain are reachable.
+    (listeners['hangar:go'] || []).forEach((fn) => fn({ detail: { tab: 'jobs' } }));
+    assert.equal(app.tab, 'jobs');
+});
+
+test('with the default settings every tab is offered, recovery included', async () => {
+    const { app } = await initAppWith(null, '#/recovery');
+    assert.ok(app.tabs.some((t) => t.id === 'recovery'));
+    assert.equal(app.tab, 'recovery', 'the deep link was ignored');
 });

@@ -70,6 +70,14 @@ test('mergeGlobal honours stored values', () => {
     assert.equal(merged.mountRoot, C.DEFAULT_GLOBAL.mountRoot);
 });
 
+test('rescueImages defaults to on, and a stored false survives the merge', () => {
+    assert.equal(C.DEFAULT_GLOBAL.rescueImages, true);
+    assert.equal(C.mergeGlobal({}).rescueImages, true);
+    // false is falsy but meaningful here: it turns the Recovery screen off.
+    assert.equal(C.mergeGlobal({ rescueImages: false }).rescueImages, false);
+    assert.equal(C.mergeGlobal({ rescueImages: null }).rescueImages, true);
+});
+
 test('mergeGlobal drops unknown keys written by a newer hangar', () => {
     const merged = C.mergeGlobal({ mountRoot: '/x', somethingNew: 'boom' });
     assert.equal(merged.mountRoot, '/x');
