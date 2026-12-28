@@ -15,3 +15,6 @@ __pycache__/
 
 # make coverage writes here.
 coverage/
+
+# Release notes live on the GitHub releases page, not in the repository.
+RELEASE_NOTES_*.md
