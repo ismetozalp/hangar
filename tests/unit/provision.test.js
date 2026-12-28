@@ -590,6 +590,27 @@ test('probeAll defaults to every requirement and drops unknown names', async () 
     assert.deepEqual((await P.probeAll(['rclone', 'borg'])).map((r) => r.tool), ['rclone']);
 });
 
+test('toolsFor scopes the probe to the features the settings enable', () => {
+    // No settings, or nothing usable in them: everything is offered.
+    for (const s of [null, undefined, {}, 'nonsense', 42])
+        assert.deepEqual(P.toolsFor(s), P.TOOLS, JSON.stringify(s));
+    // Rescue images off: the Recovery screen is not offered, so its two tools
+    // must not be reported missing either. Everything else stays in scope.
+    assert.deepEqual(P.toolsFor({ rescueImages: false }),
+        ['restic', 'rclone', 'fuse3', 'unzip', 'curl']);
+    // Only an explicit false turns the feature off.
+    assert.deepEqual(P.toolsFor({ rescueImages: true }), P.TOOLS);
+    assert.deepEqual(P.toolsFor({ rescueImages: 'no' }), P.TOOLS);
+});
+
+test('toolsFor never mutates TOOLS or shares it with the caller', () => {
+    const before = P.TOOLS.slice();
+    const scoped = P.toolsFor({ rescueImages: false });
+    scoped.push('borg');
+    assert.deepEqual(P.TOOLS, before);
+    assert.notEqual(P.toolsFor({}), P.TOOLS);
+});
+
 test('detectFamilyLive answers unknown instead of throwing without cockpit', async () => {
     assert.equal(await P.detectFamilyLive(), 'unknown');
 });

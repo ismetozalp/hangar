@@ -77,12 +77,14 @@ test('the component constructs with no deps, no DOM and no cockpit', () => {
     assert.equal(c.dirty(), false);
 });
 
-test('the editable set matches the defaults core/config.js ships, minus the two it does not own', () => {
+test('the editable set matches the defaults core/config.js ships, minus the ones it does not own', () => {
     // `version` is a schema marker owned by core/config.js, not a preference.
     // `theme` IS a preference, but it is applied and written on click rather than
-    // through the form — so it must not appear in the dirty check or the Save
-    // payload, or picking a colour would leave the screen claiming unsaved changes.
-    const NOT_FORM_FIELDS = ['version', 'theme'];
+    // through the form — so it must not be a form field, or picking a colour would
+    // leave the screen claiming unsaved changes. `rescueImages` is a deployment
+    // choice set in the file, not a preference at all. The save still carries both
+    // through to disk untouched; they are just not the form's to edit.
+    const NOT_FORM_FIELDS = ['version', 'theme', 'rescueImages'];
     const editable = Object.keys(DEFAULTS)
         .filter((k) => !NOT_FORM_FIELDS.includes(k)).sort();
     assert.deepEqual(UI.EDITABLE.slice().sort(), editable);
@@ -712,14 +714,39 @@ test('save() writes the coerced settings and clears the dirty state', async () =
     c.form.mountIdleTimeoutSec = '1800';
     c.form.notifyOnFailure = false;
     assert.equal(await c.save(), true);
+    // The form's keys, over everything else that is on disk: writeGlobal merges
+    // over the defaults, so a key the save dropped would be reset by it.
     assert.deepEqual(deps.written, [
-        { mountRoot: '/srv/mnt', mountIdleTimeoutSec: 1800, notifyOnFailure: false,
-          updateRepo: DEFAULTS.updateRepo, updateCheckOnStartup: DEFAULTS.updateCheckOnStartup,
-          repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours }
+        Object.assign({}, DEFAULTS, {
+            mountRoot: '/srv/mnt', mountIdleTimeoutSec: 1800, notifyOnFailure: false
+        })
     ]);
     assert.equal(c.dirty(), false);
     assert.equal(c.savedAt, '2026-08-01T09:00:00.000Z');
     assert.equal(c.form.mountRoot, '/srv/mnt');
+});
+
+test('save() carries the keys the form does not edit through to disk', async () => {
+    // Regression: the save used to write only the six form fields, so a settings
+    // save reset the theme and every deployment flag in the file to its default.
+    const deps = stubDeps({
+        config: {
+            mergeGlobal: Config.mergeGlobal,
+            readGlobal: () => Promise.resolve(
+                Config.mergeGlobal({ mountRoot: '/srv/mnt', theme: 'nord', rescueImages: false })),
+            writeGlobal: function (g) { written.push(g); return Promise.resolve(); }
+        }
+    });
+    const written = deps.written;
+    const c = UI.hangarSettingsUi(deps);
+    await c.load();
+    c.form.notifyOnFailure = false;
+    assert.equal(await c.save(), true);
+    assert.equal(written.length, 1);
+    assert.equal(written[0].theme, 'nord', 'the save reset the theme');
+    assert.equal(written[0].rescueImages, false, 'the save reset the deployment flag');
+    assert.equal(written[0].mountRoot, '/srv/mnt');
+    assert.equal(written[0].notifyOnFailure, false);
 });
 
 test('a failed write keeps the edit and surfaces the error with its action', async () => {

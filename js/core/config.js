@@ -45,6 +45,14 @@
         // refresh on its own; the Measure now button always works.
         repoSizeMaxAgeHours: 24,
         notifyOnFailure: true,
+        // The Recovery screen: building a rescue image and verifying it in a VM.
+        // A machine that cannot do either — an immutable OS, or one without KVM —
+        // sets this to false: the Recovery tab is not offered, and hangar stops
+        // reporting the tools only that feature needs (rear, libvirt) as missing.
+        // Nothing is removed; setting it back to true and reloading restores the
+        // screen. A deployment choice, so it lives in this file rather than in
+        // the settings form.
+        rescueImages: true,
         // Self-update. This is hangar's own upstream, so a fresh install can offer
         // updates without being configured first. Note the consequence: the plugin
         // contacts api.github.com once on page load. Clearing this field disables

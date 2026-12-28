@@ -457,6 +457,17 @@ retains.
 /usr/libexec/hangar/hangar-run   privileged backup runner
 ```
 
+### A setting that changes what the screen offers
+
+`/etc/hangar/config.json` holds more than the settings form edits. One of its
+keys is a deployment choice, read when the page loads:
+
+- **`rescueImages`** (default `true`) — set to `false` on a machine that cannot
+  build or boot a rescue image, an immutable OS or one without KVM for example.
+  The Recovery tab is not offered, and hangar stops reporting `rear` and
+  `libvirt` — the tools only that feature uses — as missing. Nothing is
+  removed; set it back to `true` and reload to get the screen again.
+
 ---
 
 ## Why restic

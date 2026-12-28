@@ -720,7 +720,14 @@
                 this.error = null;
                 this.partial = null;
                 try {
-                    const next = settingsFromForm(this.form);
+                    // The form owns only the keys it edits. Everything else in
+                    // /etc/hangar/config.json — the theme, and deployment flags
+                    // like rescueImages — must survive the save: writeGlobal()
+                    // merges over the defaults, so a key missing here would be
+                    // reset to its default on every save. Merge over what is on
+                    // disk, then overwrite with the validated form.
+                    const next = Object.assign({}, D.config.mergeGlobal(this.saved),
+                        settingsFromForm(this.form));
                     await D.config.writeGlobal(next);
                     // Re-derive from mergeGlobal rather than trusting the form, so
                     // what the screen shows is what a reader of the file would get.
