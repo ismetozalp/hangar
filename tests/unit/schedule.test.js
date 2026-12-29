@@ -1232,3 +1232,11 @@ test('the hardening that does not touch the filesystem is still there', () => {
         'RestrictRealtime=yes', 'LockPersonality=yes']
         .forEach((d) => assert.ok(unit.includes(d), 'lost: ' + d));
 });
+
+test('a job name cannot join the next line of its unit file to itself', () => {
+    const sentence = (name) => S.renderService({ id: 'j', name, repo: { id: 'r' }, schedule: { calendar: 'daily' } })
+        .split('\n').filter((l) => l.startsWith('Description='))[0];
+    assert.equal(sentence('C:\\data\\'), 'Description=hangar backup: C:\\data');
+    assert.equal(sentence('\\ \\'), 'Description=hangar backup: j');
+    assert.ok(!sentence('x'.repeat(159) + '\\y').endsWith('\\'), 'cutting the name leaves one at the end');
+});

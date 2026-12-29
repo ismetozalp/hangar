@@ -2096,3 +2096,12 @@ test('the cache flag comes before the operation, where a global flag belongs', (
     const args = R.buildArgs('backup', { repoUrl: '/srv/r', passwordFile: '/k', paths: ['/home'] });
     assert.ok(args.indexOf('--cache-dir') < args.indexOf('backup'));
 });
+
+test('a snapshot id can never be read as an option', () => {
+    const evil = '--unsafe-allow-remove-all';
+    const base = { repoUrl: '/srv/repo', target: '/tmp/t', snapshotA: 'a', snapshotB: 'b', snapshot: 'a' };
+    for (const [op, o] of [['forget', { snapshotIds: ['a', evil] }], ['snapshots', { snapshotIds: [evil] }], ['stats', { snapshotIds: [evil] }],
+        ['restore', { snapshot: evil }], ['ls', { snapshot: '-x' }], ['diff', { snapshotA: evil }], ['diff', { snapshotB: '-x' }]])
+        assert.throws(() => R.buildArgs(op, Object.assign({}, base, o)), /not a snapshot id/, op);
+    assert.equal(R.buildArgs('ls', Object.assign({}, base, { snapshot: 'latest' })).at(-1), 'latest');
+});

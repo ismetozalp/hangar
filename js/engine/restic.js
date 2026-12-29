@@ -215,6 +215,14 @@
             .filter((x) => x.length > 0);
     }
 
+    // restic would read an id with a dash in front as an option, and one of its options
+    // is --unsafe-allow-remove-all. Its own ids are hexadecimal.
+    function snapshotRef(v) {
+        const s = str(v);
+        if (s.charAt(0) === '-') fail('That is not a snapshot id: ' + s, { snapshot: s });
+        return s;
+    }
+
     function repeat(flag, values, out) {
         cleanList(values).forEach((v) => { out.push(flag, v); });
     }
@@ -292,7 +300,7 @@
             repeat('--path', o.paths, args);
             pushFlag(args, '--host', o.host);
             pushFlag(args, '--latest', o.latest);
-            cleanList(o.snapshotIds).forEach((id) => args.push(id));
+            cleanList(o.snapshotIds).forEach((id) => args.push(snapshotRef(id)));
             break;
 
         case 'forget': {
@@ -308,7 +316,7 @@
             pushFlag(args, '--host', o.host);
             if (o.prune) args.push('--prune');
             if (o.dryRun) args.push('--dry-run');
-            cleanList(o.snapshotIds).forEach((id) => args.push(id));
+            cleanList(o.snapshotIds).forEach((id) => args.push(snapshotRef(id)));
             break;
         }
 
@@ -326,7 +334,7 @@
         case 'stats':
             pushFlag(args, '--mode', o.mode);
             pushFlag(args, '--host', o.host);
-            cleanList(o.snapshotIds).forEach((id) => args.push(id));
+            cleanList(o.snapshotIds).forEach((id) => args.push(snapshotRef(id)));
             break;
 
         case 'restore': {
@@ -338,7 +346,7 @@
             repeat('--include', o.include, args);
             repeat('--exclude', o.excludes, args);
             if (o.verify) args.push('--verify');
-            args.push(snapshot);
+            args.push(snapshotRef(snapshot));
             break;
         }
 
@@ -347,7 +355,7 @@
             if (!snapshot) fail('ls requires a snapshot', { op: op });
             if (o.long) args.push('--long');
             if (o.recursive) args.push('--recursive');
-            args.push(snapshot);
+            args.push(snapshotRef(snapshot));
             const paths = cleanList(o.paths);
             if (paths.length) {
                 args.push('--');
@@ -361,7 +369,7 @@
             const b = o.snapshotB === null || o.snapshotB === undefined ? '' : str(o.snapshotB);
             if (!a || !b) fail('diff requires two snapshots', { op: op });
             if (o.metadata) args.push('--metadata');
-            args.push(a, b);
+            args.push(snapshotRef(a), snapshotRef(b));
             break;
         }
 

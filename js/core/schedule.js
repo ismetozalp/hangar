@@ -433,11 +433,13 @@
     // new directive. Flattening to one line is the entire point of this.
     function sanitizeText(value, fallback) {
         const raw = typeof value === 'string' ? value : '';
-        const clean = raw.replace(CONTROL_RE_G, ' ').replace(/\s+/g, ' ').trim();
+        // A backslash at the end would make systemd join the next line of the file to this one.
+        const clean = raw.replace(CONTROL_RE_G, ' ').replace(/\s+/g, ' ').replace(/[\s\\]+$/, '').trim();
         // The cap counts UTF-16 units, so it can land between the halves of an
         // astral character. A trailing lone surrogate is not expressible in
         // UTF-8, so drop it rather than write a broken byte into the unit file.
-        return (clean === '' ? String(fallback) : clean).slice(0, 160).replace(/[\uD800-\uDBFF]$/, '');
+        return (clean === '' ? String(fallback) : clean).slice(0, 160).replace(/[\uD800-\uDBFF]$/, '')
+            .replace(/\\+$/, '');
     }
 
     // ---- renderers ---------------------------------------------------------
