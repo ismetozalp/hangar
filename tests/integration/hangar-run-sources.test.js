@@ -101,6 +101,9 @@ case "$cmd" in
   dumpxml)
     printf '<domain type="kvm"><name>%s</name></domain>\\n' "$1"
     ;;
+  domstate)
+    echo "shut off"
+    ;;
 esac
 exit 0
 `;
@@ -598,6 +601,39 @@ test('a failing pre step aborts the backup but still runs every post step', () =
         assert.ok(!cmds.some((c) => c.startsWith('restic')), cmds.join('\n'));
         assert.ok(cmds.includes('podman start db'));
         assert.ok(cmds.includes('podman start app'));
+    });
+});
+
+// The guest takes a moment: it is off at the third question. `virsh shutdown`
+// itself answers at once, as the real one does.
+const VIRSH_STUB_SLOW = VIRSH_STUB.replace('echo "shut off"', () => `echo x >> "$HANGAR_TEST_CMD_LOG.asked"
+    if [ "$(wc -l < "$HANGAR_TEST_CMD_LOG.asked")" -ge 3 ]; then echo "shut off"; else echo "in shutdown"; fi`);
+
+test('the disks are copied only after the domain is off', () => {
+    const j = job({
+        sources: [{ id: 'vms', kind: 'libvirt', domains: ['web'], quiesce: 'shutdown' }]
+    });
+    withHost([j], { virsh: VIRSH_STUB_SLOW, restic: RESTIC_STUB_OK }, (host) => {
+        const res = run(host, 'j');
+        assert.equal(res.code, 0, res.stderr);
+        const cmds = host.commands().map((c) => c.replace('virsh -c qemu:///system ', '').split(' ')[0]);
+        assert.deepEqual(cmds.slice(cmds.indexOf('shutdown')),
+            ['shutdown', 'domstate', 'domstate', 'domstate', 'restic', 'start', 'restic']);
+    });
+});
+
+test('a domain that does not shut down is not backed up as if it had', () => {
+    const j = job({
+        sources: [{ id: 'vms', kind: 'libvirt', domains: ['web'], quiesce: 'shutdown' }]
+    });
+    withHost([j], { virsh: VIRSH_STUB.replace('shut off', 'running'), restic: RESTIC_STUB_OK }, (host) => {
+        host.env.HANGAR_SHUTDOWN_WAIT = '0';
+        const res = run(host, 'j');
+        assert.equal(res.code, 4);
+        assert.match(res.stderr, /did not shut down/);
+        const cmds = host.commands();
+        assert.ok(!cmds.some((c) => c.startsWith('restic')));
+        assert.ok(cmds.includes('virsh -c qemu:///system start web'));
     });
 });
 

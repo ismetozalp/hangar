@@ -493,13 +493,18 @@ def last_line(text):
     return lines[-1] if lines else ""
 
 
-def step(sid, argv, capture=None):
+def step(sid, argv, capture=None, until_off=None):
     """One pre- or post-backup command.
 
     `capture` names a file that the command's stdout is written to — that is how
     `virsh dumpxml` becomes a file restic can back up without a shell redirect.
+    `until_off` is a command that prints the state of a domain: the step is done
+    when that is "shut off".
     """
-    return {"source": sid, "argv": list(argv), "capture": capture}
+    st = {"source": sid, "argv": list(argv), "capture": capture}
+    if until_off:
+        st["until_off"] = list(until_off)
+    return st
 
 
 def run_capture(argv, env=None):
@@ -869,7 +874,8 @@ def libvirt_source(src, sid):
         pre.extend(step(sid, virsh_argv(uri, ["domfsfreeze", d])) for d in domains)
         post = [step(sid, virsh_argv(uri, ["domfsthaw", d])) for d in reversed(domains)]
     elif quiesce == "shutdown":
-        pre.extend(step(sid, virsh_argv(uri, ["shutdown", d])) for d in domains)
+        pre.extend(step(sid, virsh_argv(uri, ["shutdown", d]),
+                        until_off=virsh_argv(uri, ["domstate", d])) for d in domains)
         post = [step(sid, virsh_argv(uri, ["start", d])) for d in reversed(domains)]
 
     flags = restic_flags(src, sid)
@@ -1526,7 +1532,32 @@ def run_step(st, env):
         return 126, str(e)
     if res.returncode != 0:
         return res.returncode, last_line(res.stderr)
+    if st.get("until_off"):
+        return wait_until_off(st["until_off"], env)
     return 0, ""
+
+
+# How long a guest may take to shut down before the backup is given up.
+SHUTDOWN_WAIT = float(os.environ.get("HANGAR_SHUTDOWN_WAIT", "600"))
+
+
+def wait_until_off(argv, env):
+    """Wait until a domain is off; return (exit code, message).
+
+    `virsh shutdown` only asks the guest and answers at once. Without waiting, the
+    disks would be copied while the guest still writes to them, and `virsh start`
+    could come before the guest is off, and leave it off.
+    """
+    deadline = time.monotonic() + SHUTDOWN_WAIT
+    while True:
+        code, out, err = run_capture(argv, dict(env, LC_ALL="C"))
+        if code != 0:
+            return code, last_line(err)
+        if out.strip() == "shut off":
+            return 0, ""
+        if time.monotonic() >= deadline:
+            return 124, "the domain did not shut down within %gs" % SHUTDOWN_WAIT
+        time.sleep(1)
 
 
 def run_pre_steps(steps, env):
