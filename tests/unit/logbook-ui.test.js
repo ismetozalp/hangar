@@ -1958,3 +1958,26 @@ test('the size is measured with restore-size, not raw-data', () => {
     assert.ok(args.includes('restore-size'));
     assert.ok(args.includes('ff66'), 'the snapshot id never reaches restic');
 });
+
+test('a repository added elsewhere appears without a reload, and a removed one goes', async () => {
+    const saved = { listRepos: Config.listRepos, readRepo: Config.readRepo };
+    let ids = [];
+    Config.listRepos = async () => ids;
+    Config.readRepo = async (id) => ({ id, kind: 'local', path: '/srv/' + id });
+    const c = UI.hangarLogbookUi();
+    c.loadSnapshots = async () => {};
+    c.releaseMount = async () => {};
+    try {
+        await c.loadRepos();
+        assert.equal(c.repoId, '');
+        ids = ['a', 'b'];
+        await c.reposChanged();
+        assert.equal(c.repoId, 'a');
+        ids = ['b'];
+        await c.reposChanged();
+        assert.equal(c.repo.path, '/srv/b');
+        ids = [];
+        await c.reposChanged();
+        assert.equal(c.repo, null);
+    } finally { Object.assign(Config, saved); }
+});
