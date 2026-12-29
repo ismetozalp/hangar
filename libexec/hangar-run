@@ -1855,7 +1855,7 @@ def stream_restic_output(argv, env, label, stderr):
         except json.JSONDecodeError:
             log("warning", "restic stderr", text=eline)
             continue
-        if emsg.get("message_type") == "exit_error":
+        if isinstance(emsg, dict) and emsg.get("message_type") == "exit_error":
             log("error", "restic exit_error",
                 code=emsg.get("code"), error=emsg.get("message"))
 
@@ -2271,7 +2271,8 @@ def run_job(argv, run):
     repo = read_json(os.path.join(CONF_DIR, "repos", "%s.json" % repo_id))
     if not isinstance(repo, dict):
         die(1, "repository file is not an object", repo=repo_id)
-    repo.setdefault("id", repo_id)
+    # The name of the file, whatever stands in it: the id leads to the password file.
+    repo["id"] = repo_id
 
     plan = build_plan(job, repo)
 

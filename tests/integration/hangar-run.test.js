@@ -82,6 +82,26 @@ assert code == 0 and summary["message_type"] == "summary" and len(diagnostic) ==
     execFileSync('python3', ['-c', script, HELPER], { timeout: 5000, stdio: 'pipe' });
 });
 
+test('an error line of restic that is JSON but no object does not end the run', () => {
+    const script = `import runpy, sys
+runner = runpy.run_path(sys.argv[1])
+code, summary, _, _ = runner["stream_restic"](
+    [sys.executable, "-c", 'import json, sys; sys.stderr.write("null\\\\n12\\\\n[]\\\\n"); print(json.dumps({"message_type": "summary"}))'],
+    None, "backup")
+assert code == 0 and summary["message_type"] == "summary"
+`;
+    execFileSync('python3', ['-c', script, HELPER], { timeout: 5000, stdio: 'pipe' });
+});
+
+test('the password file follows the name of the repository file, not an id written in it', () => {
+    withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
+        const file = path.join(dir, 'repos', 'main.json');
+        fs.writeFileSync(file, JSON.stringify({ ...LOCAL_REPO, id: '../../elsewhere/other' }));
+        const p = plan(dir, 'nightly');
+        assert.equal(p.backup[p.backup.indexOf('--password-file') + 1], path.join(dir, 'repos', 'main.key'));
+    });
+});
+
 test('password file falls back to the on-disk key when no credential is present', () => {
     withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
         const p = plan(dir, 'nightly');
