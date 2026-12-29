@@ -223,6 +223,12 @@
         return s;
     }
 
+    // restic reads what follows --include as a pattern. A chosen file called 'x[1].txt'
+    // would bring back 'x1.txt' instead, and 'a*' every file that starts with an a.
+    function literalPattern(path) {
+        return path.replace(/[\\*?[]/g, '\\$&');
+    }
+
     function repeat(flag, values, out) {
         cleanList(values).forEach((v) => { out.push(flag, v); });
     }
@@ -343,7 +349,7 @@
             const target = o.target ? str(o.target) : '';
             if (!target) fail('restore requires a target directory', { op: op });
             args.push('--target', target);
-            repeat('--include', o.include, args);
+            repeat('--include', cleanList(o.include).map(literalPattern), args);
             repeat('--exclude', o.excludes, args);
             if (o.verify) args.push('--verify');
             args.push(snapshotRef(snapshot));

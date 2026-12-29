@@ -432,6 +432,15 @@ test('restorePlan treats an alternate target of "/" as the destructive case', ()
     assert.equal(plan.valid, true);
 });
 
+test('restorePlan refuses a target that is "/" in other words', () => {
+    ['/data/..', '/.', '/./', '/data/../', '/a/../../etc', '/data/./x'].forEach((target) => {
+        const plan = UI.restorePlan(SEL, 'alternate', target, { snapshot: 'abc' });
+        assert.equal(plan.valid, false, target);
+        assert.match(plan.problems[0], /"\." or "\.\."/);
+    });
+    assert.equal(UI.restorePlan(SEL, 'alternate', '/data/..x/.y', { snapshot: 'abc' }).valid, true);
+});
+
 test('restorePlan refuses an empty alternate target', () => {
     const plan = UI.restorePlan(SEL, 'alternate', '   ', { snapshot: 'abc' });
     assert.equal(plan.valid, false);
