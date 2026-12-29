@@ -1005,6 +1005,8 @@
                 tone: 'partial',
                 text: 'Partial — ' + plural(num(state.unreadable) || 0, 'file') + ' unreadable'
             };
+        case 'size-limit-exceeded':
+            return { tone: 'partial', text: 'Backed up, but still over the size limit' };
         case 'prune-failed':
             return { tone: 'partial', text: 'Backed up, but thinning failed' };
         case 'hook-failed':

@@ -24,6 +24,7 @@
     const Repos = need('HangarRepos', '../core/repos.js');
     const Secrets = need('HangarSecrets', '../core/secrets.js');
     const Logbook = need('HangarLogbook', '../core/logbook.js');
+    const SizeGuard = need('HangarSizeGuard', '../core/sizeguard.js');
     const Restic = need('HangarRestic', '../engine/restic.js');
     // Only for what a cloud destination IS: which remote a repository writes
     // through, which provider that remote is, and whether that provider declares
@@ -379,6 +380,12 @@
         case 'ok':
             return out(STATUS.OK, 'Succeeded', okDetail(s), null);
 
+        case 'size-limit-exceeded':
+            // Amber: the snapshot exists. The runner says why it stopped deleting.
+            return out(STATUS.PARTIAL, 'Backed up, over the size limit',
+                'The snapshot was written. ' + (SizeGuard ? SizeGuard.describeOutcome(s.size_guard)
+                    : 'The repository is still over its size limit.'), 'retry');
+
         case 'partial':
             // restic exit 3: the snapshot WAS written. Amber, never red.
             return out(STATUS.PARTIAL, 'Completed with unreadable files',
@@ -540,7 +547,7 @@
     // snapshot exists, so the destination accepted a write, which is exactly the
     // activity a provider's inactivity clock measures.
     const WROTE = { ok: true, partial: true, 'prune-failed': true, 'hook-failed': true,
-        'check-failed': true };
+        'check-failed': true, 'size-limit-exceeded': true };
 
     // The last run hangar can honestly call a success.
     //
