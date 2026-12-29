@@ -236,3 +236,21 @@ test('removing a repository, or its credentials, removes the copy for the rescue
         globalThis.HangarDialogs = saved;
     }
 });
+
+// ------------------------------------------------ a private REST server
+
+const REST = { id: 'off', kind: 'rest', url: 'https://nas:1/',
+    restUser: 'me', restPassword: 'shhh', caCertFile: '/etc/hangar/repos/off.pem' };
+
+test('the rescue image takes the certificate file of the repository with it, once', async () => {
+    const c = RecoveryUi.hangarRecoveryUi();
+    await withRepo(REST, () => recording(async () => {
+        globalThis.cockpit.file = () => ({});
+        await c.loadRepos();
+    }));
+    c.form.repoId = 'off';
+    c.form.repoUrl = Repos.buildUrl(REST);
+    assert.deepEqual(c.config().extraCopyAsIs, ['/etc/hangar/repos/off.pem']);
+    c.form.extraCopyAsIs = '/etc/hangar/repos/off.pem';
+    assert.deepEqual(c.config().extraCopyAsIs, ['/etc/hangar/repos/off.pem']);
+});

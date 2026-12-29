@@ -192,11 +192,27 @@ def auth_expired(text):
     return False
 
 
+# Mirrors of NO_SPACE_RE and NETWORK_RE in js/engine/restic.js. The page has a
+# sentence for both, and a scheduled run is where they are most often met.
+NO_SPACE_RE = re.compile(
+    r"(no space left on device|insufficient storage|disk quota exceeded|"
+    r"not enough (free )?space|ENOSPC|write: no space)", re.IGNORECASE)
+NETWORK_RE = re.compile(
+    r"(connection refused|connection reset|network is unreachable|no such host|i/o timeout|"
+    r"dial tcp|temporary failure in name resolution|tls handshake timeout|could not connect|"
+    r"ssh: connect to host|host is down|no route to host)", re.IGNORECASE)
+
+
 def classify_run(code, stderr_text):
     """restic's exit code, refined by its stderr. Mirrors classifyExit in js/engine/restic.js."""
     kind = KIND_BY_CODE.get(code, "UNKNOWN")
     if kind in REFINABLE_KINDS and auth_expired(stderr_text):
         return "AUTH_EXPIRED"
+    if kind == "GENERIC" and isinstance(stderr_text, str):
+        if NO_SPACE_RE.search(stderr_text):
+            return "NO_SPACE"
+        if NETWORK_RE.search(stderr_text):
+            return "NETWORK"
     return kind
 
 
@@ -354,6 +370,8 @@ def repo_url(repo):
 
 # Mirror of ENV_FIELDS in js/core/repos.js: the names the repository form saves.
 ENV_FIELDS = {
+    "rest": {"restUser": "RESTIC_REST_USERNAME", "restPassword": "RESTIC_REST_PASSWORD",
+             "caCertFile": "RESTIC_CACERT"},
     "s3": {"accessKeyId": "AWS_ACCESS_KEY_ID", "secretAccessKey": "AWS_SECRET_ACCESS_KEY"},
     "b2": {"accountId": "B2_ACCOUNT_ID", "accountKey": "B2_ACCOUNT_KEY"},
     "azure": {"accountName": "AZURE_ACCOUNT_NAME", "accountKey": "AZURE_ACCOUNT_KEY"},
@@ -1383,7 +1401,6 @@ def build_plan(job, repo):
     # would fail every night while the same command typed at a shell worked.
     base = ["restic", "-r", url, "--password-file", pwfile,
             "--cache-dir", RESTIC_CACHE_DIR]
-
     backup = base + ["backup", "--json"] + flags + paths
     for tag in str_list(job.get("tags"), "tags", job.get("id")):
         backup.extend(["--tag", tag])

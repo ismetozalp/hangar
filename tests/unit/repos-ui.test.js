@@ -69,7 +69,8 @@ function rejectsWith(exitStatus, message) {
 const GOOD = {
     local: { id: 'local-disk', label: 'USB disk', path: '/srv/backups/hangar' },
     sftp: { id: 'nas', label: 'Office NAS', user: 'backup', host: 'nas.lan', path: '/vol/restic' },
-    rest: { id: 'rest', label: '', url: 'https://rest.example:8000/' },
+    rest: { id: 'rest', label: '', url: 'https://rest.example:8000/', restUser: 'me', restPassword: 'pw',
+        caCertFile: '/etc/hangar/repos/rest.pem' },
     s3: { id: 's3', label: '', endpoint: 's3.eu-central-1.amazonaws.com', bucket: 'hangar',
         prefix: 'hosts/db01', accessKeyId: 'AKIA', secretAccessKey: 'shhh' },
     b2: { id: 'b2', label: '', bucket: 'hangar', prefix: 'db01', accountId: 'aid', accountKey: 'akey' },
@@ -1988,7 +1989,9 @@ test('only a local repository offers a folder picker', () => {
 });
 
 test('no remote backend offers a local picker for any field', () => {
-    for (const kind of ['sftp', 'rest', 's3', 'b2', 'azure', 'gs', 'rclone']) {
+    // The certificate of a REST server is the one exception: it is a file here.
+    assert.deepEqual(Ui.fieldsFor('rest').filter((f) => f.browse).map((f) => f.name), ['caCertFile']);
+    for (const kind of ['sftp', 's3', 'b2', 'azure', 'gs', 'rclone']) {
         const browsable = Ui.fieldsFor(kind).filter((f) => f.browse).map((f) => f.name);
         assert.deepEqual(browsable, [], `${kind} offers a local picker for ${browsable.join(', ')}`);
     }

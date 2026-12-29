@@ -157,6 +157,13 @@ depends on how the provider authenticates.
 | **Sign-in** | Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex | Run one command on **your own computer**, paste the result back. |
 | **Manual** | Jottacloud | Hangar cannot automate it — it shows you what to run. |
 
+### A server of your own
+
+A **REST server** repository can have a **User name** and a **Sign-in password**, which
+reach restic in its environment and never on a command line, and a **Certificate
+file**, for a [rest-server](https://github.com/restic/rest-server) whose certificate
+no public authority signed.
+
 ### Why sign-in needs a command on your own computer
 
 `rclone authorize` starts a local web server and asks the provider to redirect

@@ -1413,3 +1413,13 @@ test('the module keeps cockpit behind a typeof guard', () => {
     // Only the spawn call itself, which sits behind the guard above it.
     bare.forEach((l) => assert.match(l, /cockpit\.spawn/, 'unguarded cockpit use: ' + l));
 });
+
+// ------------------------------------------------ a private REST server
+
+test('validate reports an unusable certificate file', () => {
+    const rest = (o) => Repos.validate(Object.assign({ id: 'r', kind: 'rest', url: 'https://r:1/' }, o));
+    assert.deepEqual(rest({ caCertFile: '/etc/ca.pem' }), []);
+    [{ caCertFile: 'ca.pem' }, { caCertFile: '/etc/a.pem,/etc/b.pem' }, { caCertFile: '/etc/../x' }].forEach((bad) => {
+        assert.equal(rest(bad).length, 1, JSON.stringify(bad));
+    });
+});

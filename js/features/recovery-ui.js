@@ -960,7 +960,14 @@
 
             config() {
                 const cfg = drFormToConfig(this.form);
-                if (this.environ()) cfg.envFile = Secrets.envPath(cfg.repoId);
+                const environ = this.environ();
+                if (environ) cfg.envFile = Secrets.envPath(cfg.repoId);
+                // The credentials name the certificate file, so the rescue system
+                // needs the file as well.
+                const ca = (environ || []).filter(function (e) { return /^RESTIC_CACERT=\//.test(e); })[0];
+                const caFile = ca ? ca.slice('RESTIC_CACERT='.length) : '';
+                const extra = cfg.extraCopyAsIs || [];
+                if (caFile && extra.indexOf(caFile) < 0) cfg.extraCopyAsIs = extra.concat([caFile]);
                 return cfg;
             },
 
