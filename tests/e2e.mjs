@@ -457,6 +457,34 @@ async function main() {
         }
 
 
+        // ---- Buddy Backup, off and on
+        for (const on of [false, true]) {
+            const { ctx, page, consoleErrors } = await open(browser, {
+                spawn: Object.assign({}, DEFAULT_STUB.spawn, {
+                    'hangar-buddy status': JSON.stringify({ enabled: true, server: true, sends: [], addresses: [], alerts: [],
+                        host: { place: '/srv', spaceBytes: 1e9, used: 5e8, addresses: ['10.0.0.2'], port: 28420, holdDays: 30, staleDays: 7 },
+                        partners: [{ id: 'lena', name: 'Lena <i>', live: 5e8, held: 0, snapshots: 3,
+                            alerts: [{ code: 'stale', level: 'warning', text: 'No new copy for more than 7 days.' }] }] })
+                }),
+                files: Object.assign({}, DEFAULT_STUB.files, {
+                    '/etc/hangar/config.json': JSON.stringify(on ? { buddyBackup: true } : { theme: 'nord' })
+                })
+            });
+            await check(`Buddy Backup ${on ? 'on: the tab counts its warnings' : 'off: no tab, and the helper is never started'}`, async () => {
+                await page.waitForTimeout(600);
+                const asked = await page.evaluate(() => window.__hangarStub.calls
+                    .filter((c) => c.kind === 'spawn' && /hangar-buddy/.test(c.argv.join(' '))).length);
+                assertEqual(asked > 0, on, 'helper calls');
+                assertEqual(await page.locator('.nav-pills .nav-link:text-is("Buddy (1)")').count(), on ? 1 : 0, 'tab');
+                if (!on) return;
+                await page.click('.nav-pills .nav-link:text-is("Buddy (1)")');
+                await page.waitForSelector('#hangar-buddy :text("Lena <i>")', { timeout: 5000 });
+                const bad = consoleErrors.filter((e) => !/no stub for/.test(e));
+                assertEqual(bad.length, 0, `console errors: ${JSON.stringify(bad)}`);
+            });
+            await ctx.close();
+        }
+
         // ---- modal sizing, in its own context
         //
         // Opening six modals leaves Bootstrap teardown state behind — backdrops,

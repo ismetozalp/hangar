@@ -85,7 +85,7 @@ test('the editable set matches the defaults core/config.js ships, minus the ones
     // are deployment choices set in the file, not preferences at all. The save
     // still carries them through to disk untouched; they are just not the form's
     // to edit.
-    const NOT_FORM_FIELDS = ['version', 'theme', 'rescueImages', 'hostManaged'];
+    const NOT_FORM_FIELDS = ['version', 'theme', 'rescueImages', 'hostManaged', 'buddyBackupLocked'];
     const editable = Object.keys(DEFAULTS)
         .filter((k) => !NOT_FORM_FIELDS.includes(k)).sort();
     assert.deepEqual(UI.EDITABLE.slice().sort(), editable);
@@ -322,7 +322,8 @@ test('formFromSettings fills defaults and drops unknown keys', () => {
         notifyOnFailure: DEFAULTS.notifyOnFailure,
         updateRepo: DEFAULTS.updateRepo,
         updateCheckOnStartup: DEFAULTS.updateCheckOnStartup,
-        repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours
+        repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours,
+        buddyBackup: false
     });
     assert.equal(form.nonsense, undefined);
 });
@@ -334,7 +335,8 @@ test('formFromSettings on null is the shipped defaults', () => {
         notifyOnFailure: DEFAULTS.notifyOnFailure,
         updateRepo: DEFAULTS.updateRepo,
         updateCheckOnStartup: DEFAULTS.updateCheckOnStartup,
-        repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours
+        repoSizeMaxAgeHours: DEFAULTS.repoSizeMaxAgeHours,
+        buddyBackup: false
     });
 });
 
@@ -348,7 +350,7 @@ test('settingsFromForm trims and coerces exactly once', () => {
         repoSizeMaxAgeHours: '12'
     }), { mountRoot: '/srv/mnt', mountIdleTimeoutSec: 1200, notifyOnFailure: true,
           updateRepo: 'appuser/hangar', updateCheckOnStartup: true,
-          repoSizeMaxAgeHours: 12 });
+          repoSizeMaxAgeHours: 12, buddyBackup: false });
 });
 
 test('settingsFromForm keeps an unparseable timeout as null rather than zero', () => {
@@ -358,7 +360,8 @@ test('settingsFromForm keeps an unparseable timeout as null rather than zero', (
 
 test('a form round-trips through settings unchanged', () => {
     const settings = { mountRoot: '/srv/mnt', mountIdleTimeoutSec: 120, notifyOnFailure: false,
-        updateRepo: 'appuser/hangar', updateCheckOnStartup: true, repoSizeMaxAgeHours: 6 };
+        updateRepo: 'appuser/hangar', updateCheckOnStartup: true, repoSizeMaxAgeHours: 6,
+        buddyBackup: true };
     const back = UI.settingsFromForm(UI.formFromSettings(settings));
     assert.deepEqual(back, settings);
     assert.equal(UI.isDirty(UI.formFromSettings(settings), settings), false);
@@ -1723,4 +1726,76 @@ test('hidden update fields cannot block a save on a host-managed install', async
 
     const plain = await sharedDisk({ updateRepo: 'not a repository' }).open();
     assert.equal(plain.problems().length, 1, 'and it is still checked where it is shown');
+});
+
+// ------------------------------------------------------------ buddy backup
+
+// A stored file, a helper that records what it is asked, and a person who answers.
+function buddyDeps(stored, status, answer) {
+    const Buddy = require('../../js/core/buddy.js');
+    const calls = [];
+    const file = { value: stored };
+    const deps = stubDeps({
+        config: { mergeGlobal: Config.mergeGlobal, readGlobal: async () => Config.mergeGlobal(file.value),
+            writeGlobal: async (g) => { file.value = g; } },
+        buddy: Object.assign({}, Buddy, { call: async (args) => { calls.push(args[0]); return args[0] === 'status' ? status : null; } })
+    });
+    const asked = [];
+    globalThis.HangarDialogs = { confirmDialog: async (o) => { asked.push(o); return answer; } };
+    return { c: UI.hangarSettingsUi(deps), file, calls, asked };
+}
+
+test('an existing settings file leaves Buddy Backup off, and other edits do not touch it', async () => {
+    const h = buddyDeps({ version: 1, theme: 'nord' });
+    await h.c.load();
+    assert.equal(h.c.form.buddyBackup, false);
+    h.c.form.mountRoot = '/srv/mnt';
+    assert.equal(await h.c.save(), true);
+    assert.equal(h.file.value.buddyBackup, false);
+    assert.deepEqual(h.calls, [], 'the helper was started although nothing about it changed');
+});
+
+test('switching on asks nothing, writes the file first and then lets the machine follow', async () => {
+    const h = buddyDeps({ theme: 'nord' });
+    await h.c.load();
+    h.c.form.buddyBackup = true;
+    assert.equal(await h.c.save(), true);
+    assert.equal(h.file.value.buddyBackup, true);
+    assert.equal(h.file.value.theme, 'nord');
+    assert.deepEqual([h.calls, h.asked.length], [['apply'], 0]);
+});
+
+test('switching off says what happens to stored copies, and a refusal changes nothing', async () => {
+    const status = { partners: [{ name: 'Lena' }], sends: [{ name: 'Attic' }] };
+    for (const answer of [false, true]) {
+        const h = buddyDeps({ buddyBackup: true }, status, answer);
+        await h.c.load();
+        h.c.form.buddyBackup = false;
+        assert.equal(await h.c.save(), answer);
+        assert.match(h.asked[0].message, /Lena.*NOT deleted/s);
+        assert.match(h.asked[0].detail, /Attic.*restore/s);
+        assert.equal(h.file.value.buddyBackup, !answer);
+        assert.deepEqual(h.calls, answer ? ['status', 'apply'] : ['status']);
+    }
+    // Nobody is paired: nothing to explain.
+    const h = buddyDeps({ buddyBackup: true }, { partners: [], sends: [] });
+    await h.c.load();
+    h.c.form.buddyBackup = false;
+    assert.equal(await h.c.save(), true);
+    assert.equal(h.asked.length, 0);
+    delete globalThis.HangarDialogs;
+});
+
+test('a switch the host has locked is not changed, not even by a page that was loaded before', async () => {
+    const h = buddyDeps({ buddyBackup: false });
+    await h.c.load();
+    h.c.form.buddyBackup = true;
+    h.c.form.mountRoot = '/srv/mnt';
+    h.file.value = { buddyBackup: false, buddyBackupLocked: true };
+    await h.c.save();
+    assert.equal(h.file.value.buddyBackup, false);
+    assert.equal(h.file.value.buddyBackupLocked, true);
+    assert.equal(h.file.value.mountRoot, '/srv/mnt');
+    await h.c.load();
+    assert.equal(h.c.buddyLocked, true);
 });

@@ -50,6 +50,10 @@
     // discover it only when an update fails halfway.
     const TOOLS = ['restic', 'rclone', 'fuse3', 'rear', 'libvirt', 'unzip', 'curl'];
 
+    // For Buddy Backup, on the machine that keeps a copy for someone. Not in TOOLS:
+    // nobody is told it is missing, and it is only offered from the Buddy screen.
+    const BUDDY_TOOLS = ['rest-server'];
+
     // What a host-managed install must provide: the tools hangar cannot do
     // without. The others serve features hangar drives itself — rescue images
     // (rear, libvirt) and its own update downloads (unzip, curl) — which a
@@ -136,6 +140,16 @@
                 debian: ['virtinst'],
                 suse: ['virt-install'], arch: ['virt-install']
             }
+        },
+        'rest-server': {
+            tool: 'rest-server',
+            binary: 'rest-server',
+            versionArgs: ['--version'],
+            minVersion: '0.13.0',
+            optional: true,
+            reason: 'Needed only to keep a copy for a buddy.',
+            // Everyone else takes the official static binary.
+            packages: { rhel: [], fedora: [], debian: ['restic-rest-server'], suse: [], arch: [] }
         },
         unzip: {
             tool: 'unzip',
@@ -274,6 +288,15 @@
                 ppc64le: 'ppc64le', s390x: 's390x', riscv64: 'riscv64'
             }
         },
+        'rest-server': {
+            repo: 'restic/rest-server',
+            asset: function (v, a) { return 'rest-server_' + v + '_linux_' + a + '.tar.gz'; },
+            sums: 'SHA256SUMS',
+            sig: 'SHA256SUMS.asc',
+            arch: {
+                amd64: 'amd64', arm64: 'arm64', arm: 'armv7', '386': '386', ppc64le: 'ppc64le'
+            }
+        },
         rclone: {
             repo: 'rclone/rclone',
             asset: function (v, a) { return 'rclone-v' + v + '-linux-' + a + '.zip'; },
@@ -287,7 +310,7 @@
 
     // The versions this project was verified against; used as the default offer for
     // the static-binary fallback, never as an assertion about what is installed.
-    const RECOMMENDED_VERSION = { restic: '0.19.1', rclone: '1.74.3' };
+    const RECOMMENDED_VERSION = { restic: '0.19.1', rclone: '1.74.3', 'rest-server': '0.15.0' };
 
     const ARCH_ALIAS = {
         x86_64: 'amd64', amd64: 'amd64', x64: 'amd64',
@@ -481,7 +504,7 @@
             // package hangar cannot name is worse than installing nothing.
             if (own(REQUIREMENTS, name)) want[name] = true;
         });
-        return TOOLS.filter(function (t) { return want[t]; })
+        return TOOLS.concat(BUDDY_TOOLS).filter(function (t) { return want[t]; })
             .map(function (t) { return stepFor(t, fam); });
     }
 
@@ -813,7 +836,7 @@
     }
 
     const HangarProvision = {
-        FAMILIES, TOOLS, HOST_TOOLS, METHOD, REQUIREMENTS, EPEL_ONLY, EPEL_PACKAGE, PACKAGE_MANAGER, BINARY_RELEASE, RECOMMENDED_VERSION, PK,
+        FAMILIES, TOOLS, HOST_TOOLS, BUDDY_TOOLS, METHOD, REQUIREMENTS, EPEL_ONLY, EPEL_PACKAGE, PACKAGE_MANAGER, BINARY_RELEASE, RECOMMENDED_VERSION, PK,
         packageManagerFor, manualCommand, packageKitPackageFor, packageKitCommand,
         manualInstructions,
         parseVersion, formatVersion, compareVersions, meetsMinimum,

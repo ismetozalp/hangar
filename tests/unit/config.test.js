@@ -269,3 +269,11 @@ test('a repository is not looked for without privileges', () => withFile(() => {
     await assert.rejects(C.readRepo('nas'), (e) => e.kind === 'ADMIN_REQUIRED');
     assert.deepEqual(asked, ['require']);
 }));
+
+test('Buddy Backup is off and not locked unless the file says so, and unknown to an old file', () => {
+    for (const old of [undefined, {}, { version: 1, hostManaged: true, rescueImages: false }]) {
+        const g = C.mergeGlobal(old);
+        assert.deepEqual([g.buddyBackup, g.buddyBackupLocked], [false, false]);
+    }
+    assert.equal(C.mergeGlobal({ buddyBackup: true, buddyBackupLocked: true }).buddyBackupLocked, true);
+});

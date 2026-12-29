@@ -754,6 +754,9 @@
                     // asked to create one, so open the form rather than landing
                     // them on a screen and making them find the button again.
                     root.addEventListener('hangar:new-repository', () => { this.openAdd(); });
+                    root.addEventListener('hangar:repository-paired', (ev) => {
+                        this.addPaired((ev && ev.detail) || {});
+                    });
                 }
                 await this.refresh();
             },
@@ -888,8 +891,31 @@
             // --- actions ---------------------------------------------------
 
             async openAdd() {
-                const repo = await repoEditDialog({ mode: 'add', form: blankForm('local'), existingIds: this.existingIds() });
+                const settings = await Config.readGlobal().catch(function () { return null; });
+                const repo = await repoEditDialog({ mode: 'add', form: blankForm('local'),
+                    existingIds: this.existingIds(), buddy: !!settings && settings.buddyBackup === true });
                 if (repo) await this.create(repo);
+            },
+
+            // Pairing with a buddy ends here, with a definition for the usual way of
+            // adding a repository. It is stored before anything is asked: the code was
+            // good for one use, and a closed password dialog must not waste it.
+            async addPaired(detail) {
+                try {
+                    const repo = detail.repo || await Config.readRepo(detail.repoId);
+                    await Config.writeRepo(repo);
+                    if (root.HangarDialogs && typeof root.dispatchEvent === 'function')
+                        root.dispatchEvent(new CustomEvent('hangar:go', { detail: { tab: 'repos' } }));
+                    if (detail.existing) {
+                        this.alert = okAlert('Pair again', 'Repository ' + str(repo.id) + ' has its new sign-in.', repo.id);
+                        await this.refresh();
+                        this.announceChange();
+                        return;
+                    }
+                    await this.create(repo);
+                } catch (e) {
+                    this.alert = toAlert(e, 'Add repository');
+                }
             },
 
             async openEdit(row) {
@@ -924,11 +950,13 @@
 
                 this.alert = null;
                 this.loading = true;
+                let wantsJob = false;
                 try {
                     await Secrets.writeKey(repo.id, password);
                     await Config.writeRepo(repo);
                     await runDocument('init', resticOptions(repo));
                     this.alert = okAlert('Add repository', 'Repository ' + str(repo.id) + ' is ready.', repo.id);
+                    if (repo.buddy) wantsJob = true;
                 } catch (e) {
                     if (isAlreadyInitialised(e)) {
                         this.alert = okAlert('Add repository',
@@ -945,12 +973,17 @@
                     await this.refresh();
                     this.announceChange();
                 }
+                if (wantsJob && typeof root.dispatchEvent === 'function')
+                    root.dispatchEvent(new CustomEvent('hangar:new-job',
+                        { detail: { repo: repo.id, name: 'Off-site copy at ' + (str(repo.label) || repo.id) } }));
             },
 
             async update(row, repo) {
                 row.busy = 'save';
                 try {
                     const next = keepExtraCredentials(row.repo, repo);
+                    // Not a field of the form: that this repository is at a buddy.
+                    if (row.repo.buddy && next.kind === row.repo.kind) next.buddy = row.repo.buddy;
                     await Config.writeRepo(next);
                     if (!Repos.spawnEnv(next).environ) await Secrets.removeEnv(next.id);
                 } catch (e) {
@@ -1259,6 +1292,8 @@
             receive(o) {
                 o = o && typeof o === 'object' ? o : {};
                 this.mode = o.mode === 'edit' ? 'edit' : 'add';
+                this.kinds = kindChoices().concat(o.buddy === true
+                    ? [{ value: 'buddy', label: 'A buddy who also runs Hangar' }] : []);
                 const seed = o.form && typeof o.form === 'object' ? o.form : null;
                 this.form = seed ? Object.assign(blankForm(seed.kind), seed) : blankForm('local');
                 // A kind the form carries but this build does not know would render a
@@ -1288,6 +1323,15 @@
             guardTradeoffs() { return GUARD_TRADEOFFS.slice(); },
 
             setKind(kind) {
+                // Not a backend of its own. Pairing gives a REST repository, complete.
+                if (kind === 'buddy') {
+                    hideModal('hangar-repo-edit');
+                    if (typeof this._resolve === 'function') this._resolve(null);
+                    this._resolve = null;
+                    if (typeof root.dispatchEvent === 'function')
+                        root.dispatchEvent(new CustomEvent('hangar:buddy-dialog', { detail: { step: 'join' } }));
+                    return;
+                }
                 // <select> can only offer the kinds we listed, but the method is also
                 // the programmatic entry point — coerce rather than render an empty
                 // form for a kind that has no fields.
@@ -1417,7 +1461,14 @@
     function hideModal(id) {
         const el = root.document && root.document.getElementById(id);
         if (!el || !root.bootstrap) return;
-        root.bootstrap.Modal.getOrCreateInstance(el).hide();
+        const m = root.bootstrap.Modal.getOrCreateInstance(el);
+        // Bootstrap ignores hide() while the dialog is still fading in, and a choice
+        // made that fast would leave it on top of the next one.
+        const late = function () { m.hide(); };
+        el.addEventListener('shown.bs.modal', late, { once: true });
+        el.addEventListener('hidden.bs.modal', function () { el.removeEventListener('shown.bs.modal', late); },
+            { once: true });
+        m.hide();
     }
 
     const TEMPLATE = [

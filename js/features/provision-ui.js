@@ -52,6 +52,7 @@
         restic: 'The backup engine. Hangar cannot back anything up without it.',
         fuse3: 'Lets the Logbook mount a snapshot and browse it as an ordinary file tree. Without it the Logbook still works, but falls back to listing files instead of mounting them.',
         rclone: 'Adds off-site destinations — anything an existing rclone remote can reach.',
+        'rest-server': 'Receives the backups of a buddy. It is restic\'s own server, and hangar runs it without any rights to the rest of this machine.',
         rear: 'Builds the bootable rescue image used for bare-metal recovery.',
         libvirt: 'Runs the recovery drill: boots the rescue image in a throwaway virtual machine to prove it actually recovers.'
     };

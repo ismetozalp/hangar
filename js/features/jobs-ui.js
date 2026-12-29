@@ -1355,6 +1355,13 @@
                 root.addEventListener('hangar:repos-changed', async () => {
                     try { this.repos = await this.loadRepos(); } catch (e) { /* keep the old list */ }
                 });
+                // A repository was just made and wants a job. The usual editor, with
+                // the destination chosen.
+                root.addEventListener('hangar:new-job', (ev) => {
+                    const d = (ev && ev.detail) || {};
+                    emit('hangar:go', { tab: 'jobs' });
+                    this.openEditor(Object.assign(emptyForm(), { repo: str(d.repo), name: str(d.name) }));
+                });
                 return true;
             },
 

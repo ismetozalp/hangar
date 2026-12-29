@@ -44,7 +44,7 @@
                     <button class="nav-link py-1 px-3"
                             :class="{ active: tab === t.id }"
                             @click="tab = t.id"
-                            x-text="t.label"></button>
+                            x-text="tabLabel(t)"></button>
                 </li>
             </template>
         </ul>
@@ -112,6 +112,7 @@
         <div x-show="tab === 'overview'"   id="hangar-overview"></div>
         <div x-show="tab === 'repos'"      id="hangar-repos"></div>
         <div x-show="tab === 'jobs'"       id="hangar-jobs"></div>
+        <div x-show="tab === 'buddy'"      id="hangar-buddy"></div>
         <div x-show="tab === 'logbook'"    id="hangar-logbook"></div>
         <div x-show="tab === 'recovery'"   id="hangar-recovery"></div>
         <div x-show="tab === 'settings'"   id="hangar-settings"></div>
@@ -155,6 +156,7 @@
 <!-- AFTER config.js: reposize.js reads and writes under the state directory, and
      it is core/config.js that owns that path. -->
 <script src="js/core/reposize.js"></script>
+<script src="js/core/buddy.js"></script>
 
 <!-- Engine -------------------------------------------------------------- -->
 <script src="js/engine/restic.js"></script>
@@ -167,6 +169,7 @@
 <!-- The cloud-destination wizard. After repos-ui.js, which opens it. -->
 <script src="js/features/rclone-ui.js"></script>
 <script src="js/features/jobs-ui.js"></script>
+<script src="js/features/buddy-ui.js"></script>
 <script src="js/features/logbook-ui.js"></script>
 <script src="js/features/recovery-ui.js"></script>
 <script src="js/features/provision-ui.js"></script>

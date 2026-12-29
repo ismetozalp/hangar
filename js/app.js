@@ -10,6 +10,7 @@
         { id: 'overview',  label: 'Overview' },
         { id: 'repos',     label: 'Repositories' },
         { id: 'jobs',      label: 'Jobs' },
+        { id: 'buddy',     label: 'Buddy' },
         { id: 'logbook',   label: 'Logbook' },
         { id: 'recovery',  label: 'Recovery' },
         { id: 'settings',  label: 'Settings' }
@@ -18,10 +19,14 @@
     // The tabs a settings object offers. Pure, and exported for the tests: a
     // machine that set rescueImages to false — it cannot build or boot a rescue
     // image — is not shown a Recovery tab that could only fail on it.
+    // The Buddy tab is the other way round: it is there only once switched on.
     function tabsFor(settings) {
-        if (settings && settings.rescueImages === false)
-            return TABS.filter(function (t) { return t.id !== 'recovery'; });
-        return TABS.slice();
+        const s = settings || {};
+        return TABS.filter(function (t) {
+            if (t.id === 'recovery') return s.rescueImages !== false;
+            if (t.id === 'buddy') return s.buddyBackup === true;
+            return true;
+        });
     }
 
     function hangarApp() {
@@ -36,7 +41,9 @@
         });
 
         return Object.assign({}, updateUi, {
-            tabs: TABS,
+            tabs: tabsFor(null),
+            // Warnings of the Buddy screen, counted on its tab.
+            buddyAlerts: 0,
             tab: 'overview',
             ready: false,
             missing: [],
@@ -84,6 +91,11 @@
                 if (was && !this.adminRequired)
                     root.dispatchEvent(new CustomEvent('hangar:access-granted'));
                 return !this.adminRequired;
+            },
+
+            // Warnings about a copy kept for a buddy are worth seeing from any screen.
+            tabLabel(t) {
+                return t.id === 'buddy' && this.buddyAlerts ? t.label + ' (' + this.buddyAlerts + ')' : t.label;
             },
 
             // --- theming ------------------------------------------------------
@@ -176,6 +188,17 @@
                     if (this.settings) this.settings.theme = id;
                     this.applyTheme(id);
                 });
+                // The switch in the settings adds or takes the tab without a reload.
+                root.addEventListener('hangar:buddy', (ev) => {
+                    const on = !!(ev && ev.detail && ev.detail.on);
+                    this.settings = Object.assign({}, this.settings, { buddyBackup: on });
+                    this.tabs = tabsFor(this.settings);
+                    if (!on && this.tab === 'buddy') this.tab = 'settings';
+                });
+                root.addEventListener('hangar:buddy-alerts', (ev) => {
+                    this.buddyAlerts = (ev && ev.detail && ev.detail.count) || 0;
+                });
+                root.addEventListener('hangar:buddy-install', () => { this.openProvision(['rest-server']); });
                 root.addEventListener('storage', (ev) => {
                     if (ev && ev.key === 'shell:style' &&
                         (!this.settings || this.settings.theme === 'system'))
@@ -251,12 +274,12 @@
                 }).join(', ');
             },
 
-            openProvision() {
+            openProvision(tools) {
                 // The banner hides the button when the host manages the tools;
                 // this is the guard behind it, so a stale click or a dispatched
                 // event cannot open an installer the host has taken away.
                 if (this.hostManaged) return false;
-                root.dispatchEvent(new CustomEvent('hangar:provision', { detail: this.missing }));
+                root.dispatchEvent(new CustomEvent('hangar:provision', { detail: Array.isArray(tools) ? tools : this.missing }));
             }
         });
     }

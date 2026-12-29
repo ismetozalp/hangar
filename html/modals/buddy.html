@@ -1,0 +1,167 @@
+<!-- Pairing with a buddy, and the settings of a place kept for one.
+     Opened by the 'hangar:buddy-dialog' event from js/features/buddy-ui.js. One dialog
+     for all steps, so that the code, the digits and a failure appear in one place. -->
+<div class="modal fade" id="hangar-buddy-dialog" tabindex="-1" data-bs-backdrop="static"
+     aria-labelledby="hangar-buddy-dialog-title" aria-hidden="true" x-data="hangarBuddyDialog()">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="hangar-buddy-dialog-title" x-text="title()"></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+
+            <div class="modal-body">
+                <!-- The space for all buddies, asked once -->
+                <template x-if="step === 'host'">
+                    <form id="hangar-buddy-host" @submit.prevent="submitHost()">
+                        <div class="mb-3">
+                            <label class="form-label" for="hangar-buddy-space">How much space may all buddies use together?</label>
+                            <div class="input-group" style="max-width: 14rem">
+                                <input id="hangar-buddy-space" class="form-control" type="number" min="1" step="any" x-model="form.spaceGB">
+                                <span class="input-group-text">GB</span>
+                            </div>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="hangar-buddy-folder">Folder for the copies</label>
+                            <div class="input-group">
+                                <input id="hangar-buddy-folder" class="form-control hangar-mono" x-model="form.place" :readonly="!isNew"
+                                       placeholder="/srv" autocomplete="off" spellcheck="false">
+                                <button type="button" class="btn btn-outline-secondary" x-show="isNew" @click="browse()">Browse…</button>
+                            </div>
+                        </div>
+                        <div class="mb-3" role="group" aria-labelledby="hangar-buddy-where">
+                            <div class="form-label" id="hangar-buddy-where">Where buddies reach this machine</div>
+                            <template x-for="a in shownAddresses()" :key="a.address">
+                                <div class="form-check">
+                                    <input class="form-check-input" type="checkbox" :id="'hangar-buddy-a-' + a.address" :value="a.address" x-model="form.addresses">
+                                    <label class="form-check-label" :for="'hangar-buddy-a-' + a.address" x-text="addressLabel(a)"></label>
+                                </div>
+                            </template>
+                            <button type="button" class="btn btn-link btn-sm p-0" @click="allAddresses = true"
+                                    x-show="!allAddresses && shownAddresses().length < addresses.length">Show all addresses</button>
+                            <div class="form-text">Only private networks: a VPN you share, such as Tailscale, NetBird or
+                                WireGuard, and your LAN. One port for everyone.</div>
+                        </div>
+                        <div class="row g-3">
+                            <div class="col-sm-6">
+                                <label class="form-label" for="hangar-buddy-hold">Keep removed files</label>
+                                <div class="input-group">
+                                    <input id="hangar-buddy-hold" class="form-control" type="number" min="1" max="3650" x-model="form.holdDays">
+                                    <span class="input-group-text">days</span>
+                                </div>
+                                <div class="form-text">Protects a buddy's history if their machine is broken into.</div>
+                            </div>
+                            <div class="col-sm-6">
+                                <label class="form-label" for="hangar-buddy-stale">Warn without a copy for</label>
+                                <div class="input-group">
+                                    <input id="hangar-buddy-stale" class="form-control" type="number" min="1" max="3650" x-model="form.staleDays">
+                                    <span class="input-group-text">days</span>
+                                </div>
+                            </div>
+                        </div>
+                        <ul class="alert alert-danger small mt-3 mb-0 ps-4" x-show="problems.length" role="alert">
+                            <template x-for="p in problems" :key="p"><li x-text="p"></li></template>
+                        </ul>
+                    </form>
+                </template>
+
+                <template x-if="step === 'invite' || step === 'edit'">
+                    <form id="hangar-buddy-person" @submit.prevent="step === 'edit' ? submitEdit() : submitInvite()">
+                        <label class="form-label" for="hangar-buddy-name">Name of your buddy</label>
+                        <input id="hangar-buddy-name" class="form-control" x-model="name" maxlength="60" autocomplete="off">
+                        <div class="mt-3" x-show="step === 'edit'">
+                            <label class="form-label" for="hangar-buddy-limit">At most <span class="text-secondary small">(optional)</span></label>
+                            <div class="input-group" style="max-width: 14rem">
+                                <input id="hangar-buddy-limit" class="form-control" type="number" min="1" step="any" x-model="limitGB">
+                                <span class="input-group-text">GB</span>
+                            </div>
+                            <div class="form-text">Empty: they share the space with everyone else. Over the limit they
+                                are not let in until you raise it.</div>
+                        </div>
+                    </form>
+                </template>
+
+                <div x-show="step === 'again' && busy" class="text-secondary" role="status">Creating a code…</div>
+
+                <template x-if="step === 'code' && invitation">
+                    <div>
+                        <p>Your buddy enters it in their Hangar, under Buddy. It works once, and for
+                            <strong x-text="left()"></strong> more minutes. Leave this dialog open.</p>
+                        <textarea class="form-control hangar-mono small" rows="5" readonly aria-label="The code"
+                                  x-text="invitation.code" @focus="$el.select()"></textarea>
+                        <button type="button" class="btn btn-sm btn-outline-secondary mt-2" @click="copy()"
+                                x-text="copied ? 'Copied' : 'Copy'"></button>
+                        <p class="small text-secondary mt-3 mb-0">If this machine has a firewall, allow TCP port
+                            <span class="hangar-mono" x-text="invitation.port"></span> on
+                            <span class="hangar-mono" x-text="invitation.addresses.join(', ')"></span>.</p>
+                    </div>
+                </template>
+
+                <template x-if="step === 'request' && request">
+                    <div>
+                        <p>A machine named <strong x-text="request.name"></strong> has used the code. Ask your buddy, by
+                            phone for example, to read out the digits on their screen. Accept only if they are these:</p>
+                        <p class="fs-3 text-center hangar-mono" x-text="request.digits"></p>
+                    </div>
+                </template>
+
+                <p x-show="step === 'kept'" class="mb-0">Your buddy can back up here now. You find the copy, its size and its
+                    age on this screen.</p>
+
+                <template x-if="step === 'join'">
+                    <form id="hangar-buddy-join" @submit.prevent="join()">
+                        <p>Your buddy creates the code in their Hangar, under Buddy, with <em>Keep a copy for a buddy</em>.</p>
+                        <div class="mb-3">
+                            <label class="form-label" for="hangar-buddy-code">Code</label>
+                            <textarea id="hangar-buddy-code" class="form-control hangar-mono small" rows="5" x-model="code"
+                                      autocomplete="off" spellcheck="false" placeholder="hangar-buddy-1.…"></textarea>
+                        </div>
+                        <label class="form-label" for="hangar-buddy-own">Name your buddy sees</label>
+                        <input id="hangar-buddy-own" class="form-control" x-model="ownName" maxlength="60" autocomplete="off">
+                    </form>
+                </template>
+
+                <template x-if="step === 'compare' || step === 'waiting'">
+                    <div>
+                        <p>Read these digits to your buddy, by phone for example. Their screen must show the same:</p>
+                        <p class="fs-3 text-center hangar-mono" x-text="digits"></p>
+                        <p x-show="step === 'waiting' && !error" class="text-secondary mb-0" role="status">Waiting until your buddy accepts…</p>
+                    </div>
+                </template>
+
+                <template x-if="step === 'remove'">
+                    <div>
+                        <p>This machine stops listening for <span x-text="partner.name"></span>. What happens to the stored copy?</p>
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="radio" id="hangar-buddy-keep" value="keep" x-model="removeData">
+                            <label class="form-check-label" for="hangar-buddy-keep">Keep it. The folder is renamed and only root can read it.</label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" id="hangar-buddy-delete" value="delete" x-model="removeData">
+                            <label class="form-check-label" for="hangar-buddy-delete">Delete it for good. Your buddy loses this copy and all its history.</label>
+                        </div>
+                    </div>
+                </template>
+
+                <div x-show="error" class="alert alert-danger mt-3 mb-0" role="alert" x-text="error"></div>
+            </div>
+
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"
+                        x-text="step === 'request' ? 'Refuse' : (step === 'kept' ? 'Close' : 'Cancel')"></button>
+                <button type="submit" form="hangar-buddy-host" class="btn btn-primary" :disabled="busy" x-show="step === 'host'"
+                        x-text="isNew ? 'Continue' : 'Save'"></button>
+                <button type="submit" form="hangar-buddy-person" class="btn btn-primary" :disabled="busy || !name.trim()"
+                        x-show="step === 'invite' || step === 'edit'"
+                        x-text="step === 'edit' ? 'Save' : (busy ? 'Creating…' : 'Create code')"></button>
+                <button type="button" class="btn btn-primary" :disabled="busy" x-show="step === 'request' && invitation"
+                        @click="accept()">Same digits, accept</button>
+                <button type="submit" form="hangar-buddy-join" class="btn btn-primary" :disabled="busy || !code.trim()"
+                        x-show="step === 'join'">Continue</button>
+                <button type="button" class="btn btn-primary" x-show="step === 'compare'" @click="same()">They are the same</button>
+                <button type="button" :class="'btn ' + (removeData === 'delete' ? 'btn-danger' : 'btn-primary')"
+                        :disabled="busy || !removeData" x-show="step === 'remove'" @click="remove()">Unpair</button>
+            </div>
+        </div>
+    </div>
+</div>

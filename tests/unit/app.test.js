@@ -22,7 +22,7 @@ test('module loads with no DOM present', () => {
 
 test('tabs cover every screen the plugin ships', () => {
     const ids = App.TABS.map((t) => t.id);
-    assert.deepEqual(ids, ['overview', 'repos', 'jobs', 'logbook', 'recovery', 'settings']);
+    assert.deepEqual(ids, ['overview', 'repos', 'jobs', 'buddy', 'logbook', 'recovery', 'settings']);
     for (const t of App.TABS) {
         assert.ok(t.label && typeof t.label === 'string', `${t.id} has no label`);
     }
@@ -36,6 +36,17 @@ test('tabsFor hides the Recovery tab when rescue images are off', () => {
         assert.deepEqual(ids(s), full, JSON.stringify(s));
     assert.deepEqual(ids({ rescueImages: false }),
         ['overview', 'repos', 'jobs', 'logbook', 'settings']);
+});
+
+test('the Buddy tab is there only when the setting is exactly true', () => {
+    const has = (s) => App.tabsFor(s).some((t) => t.id === 'buddy');
+    for (const s of [null, {}, { buddyBackup: false }, { buddyBackup: 'true' }, { buddyBackup: 1 }])
+        assert.equal(has(s), false, JSON.stringify(s));
+    assert.equal(has({ buddyBackup: true, rescueImages: false }), true);
+    const app = App.hangarApp();
+    assert.ok(!app.tabs.some((t) => t.id === 'buddy'), 'shown before the settings are read');
+    app.buddyAlerts = 2;
+    assert.deepEqual(App.TABS.slice(2, 4).map((t) => app.tabLabel(t)), ['Jobs', 'Buddy (2)']);
 });
 
 test('no tab is labelled "Time Machine"', () => {

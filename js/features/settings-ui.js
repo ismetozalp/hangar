@@ -21,13 +21,14 @@
     const Prov = root.HangarProvision || (req ? req('../core/provision.js') : null);
     const Secrets = root.HangarSecrets || (req ? req('../core/secrets.js') : null);
     const Themes = root.HangarThemes || (req ? req('../core/themes.js') : null);
+    const Buddy = root.HangarBuddy || (req ? req('../core/buddy.js') : null);
 
     // ------------------------------------------------------------------ pure
 
     // The settings a user may edit. `version` is in DEFAULT_GLOBAL too, but
     // it is a schema marker owned by core/config.js, not a preference.
     const EDITABLE = ['mountRoot', 'mountIdleTimeoutSec', 'notifyOnFailure',
-        'updateRepo', 'updateCheckOnStartup', 'repoSizeMaxAgeHours'];
+        'updateRepo', 'updateCheckOnStartup', 'repoSizeMaxAgeHours', 'buddyBackup'];
 
     // Bounds for the idle timeout, with reasons, because "absurd" has to mean
     // something specific to be testable:
@@ -220,7 +221,8 @@
             notifyOnFailure: notifyProblems(f.notifyOnFailure),
             updateRepo: updateRepoProblems(f.updateRepo),
             updateCheckOnStartup: checkOnStartupProblems(f.updateCheckOnStartup),
-            repoSizeMaxAgeHours: sizeAgeProblems(f.repoSizeMaxAgeHours)
+            repoSizeMaxAgeHours: sizeAgeProblems(f.repoSizeMaxAgeHours),
+            buddyBackup: []         // a checkbox, and anything but true is off
         };
     }
 
@@ -247,7 +249,8 @@
             notifyOnFailure: !!merged.notifyOnFailure,
             updateRepo: str(merged.updateRepo),
             updateCheckOnStartup: !!merged.updateCheckOnStartup,
-            repoSizeMaxAgeHours: merged.repoSizeMaxAgeHours
+            repoSizeMaxAgeHours: merged.repoSizeMaxAgeHours,
+            buddyBackup: merged.buddyBackup === true
         };
     }
 
@@ -263,7 +266,8 @@
             notifyOnFailure: !!f.notifyOnFailure,
             updateRepo: trimmed(f.updateRepo),
             updateCheckOnStartup: !!f.updateCheckOnStartup,
-            repoSizeMaxAgeHours: h === null ? null : h
+            repoSizeMaxAgeHours: h === null ? null : h,
+            buddyBackup: f.buddyBackup === true
         };
     }
 
@@ -275,7 +279,8 @@
     // string. Anything unparseable compares as raw text, so a half-typed number
     // still reads as dirty instead of collapsing to "unchanged".
     function sameValue(name, a, b) {
-        if (name === 'notifyOnFailure' || name === 'updateCheckOnStartup') return !!a === !!b;
+        if (name === 'notifyOnFailure' || name === 'updateCheckOnStartup' || name === 'buddyBackup')
+            return !!a === !!b;
         if (name === 'mountIdleTimeoutSec' || name === 'repoSizeMaxAgeHours') {
             const x = toNumber(a);
             const y = toNumber(b);
@@ -557,6 +562,7 @@
             errors: d.errors || Errors,
             config: d.config || Config,
             provision: d.provision || Prov,
+            buddy: d.buddy || Buddy,
             // Injected in tests; in the browser this reads /etc/hangar/installed-version.
             readVersion: d.readVersion || readInstalledVersion,
             now: d.now || function () { return new Date().toISOString(); },
@@ -593,6 +599,8 @@
             // install is updated by its host, so the update fields below are not
             // the screen's to show.
             hostManaged: false,
+            // The host has decided whether there is Buddy Backup.
+            buddyLocked: false,
             form: formFromSettings(null),
             error: null,            // fatal load or save failure
             partial: null,          // non-fatal outcome — a warning, never a failure
@@ -676,6 +684,7 @@
                     const settings = await D.config.readGlobal();
                     this.saved = settings;
                     this.hostManaged = !!(settings && settings.hostManaged === true);
+                    this.buddyLocked = D.buddy.isLocked(settings);
                     // Appearance lives outside `form`, so it is read straight from
                     // the loaded settings rather than through formFromSettings.
                     if (Themes) {
@@ -744,6 +753,9 @@
             async save() {
                 if (this.problems().length) return false;
                 if (this.saving) return false;
+                const buddy = changedFields(this.form, this.saved).indexOf('buddyBackup') >= 0;
+                // Asked before anything is written. Cancelling leaves the form as it is.
+                if (buddy && !this.form.buddyBackup && !await this.confirmBuddyOff()) return false;
                 this.saving = true;
                 this.error = null;
                 this.partial = null;
@@ -757,10 +769,13 @@
                     // since, and only the fields edited here go on top.
                     const next = Object.assign({}, D.config.mergeGlobal(await D.config.readGlobal()));
                     const edited = settingsFromForm(this.form);
+                    // The lock is read from the file as well, and not from this page.
+                    const locked = D.buddy.isLocked(next);
                     changedFields(this.form, this.saved).forEach(function (name) {
-                        next[name] = edited[name];
+                        if (name !== 'buddyBackup' || !locked) next[name] = edited[name];
                     });
                     await D.config.writeGlobal(next);
+                    if (buddy) await this.applyBuddy(next.buddyBackup === true);
                     // Re-derive from mergeGlobal rather than trusting the form, so
                     // what the screen shows is what a reader of the file would get.
                     this.saved = D.config.mergeGlobal(next);
@@ -782,6 +797,27 @@
                 } finally {
                     this.saving = false;
                 }
+            },
+
+            async confirmBuddyOff() {
+                let message;
+                try {
+                    message = D.buddy.offMessage(await D.buddy.call(['status']));
+                } catch (e) {
+                    this.error = e;
+                    this.errorFrom = 'save';
+                    return false;
+                }
+                const dialogs = root.HangarDialogs;
+                if (!message) return true;
+                return !!dialogs && !!await dialogs.confirmDialog(message);
+            },
+
+            // The file is the switch, and this makes the machine follow it.
+            async applyBuddy(on) {
+                await D.buddy.call(['apply']);
+                if (root.dispatchEvent && typeof root.CustomEvent === 'function')
+                    root.dispatchEvent(new root.CustomEvent('hangar:buddy', { detail: { on: on } }));
             },
 
             revert() {
@@ -1005,6 +1041,19 @@
         '      <template x-for="p in problemsFor(\'notifyOnFailure\')" :key="p">',
         '        <div class="invalid-feedback d-block" x-text="p"></div>',
         '      </template>',
+        '    </div>',
+
+        // --- buddy backup --------------------------------------------------
+        '    <div class="form-check mb-3">',
+        '      <input class="form-check-input" id="hangar-buddy-switch" type="checkbox"',
+        '             x-model="form.buddyBackup" @change="touched()" :disabled="buddyLocked"',
+        '             aria-describedby="hangar-buddy-switch-help">',
+        '      <label class="form-check-label" for="hangar-buddy-switch">Buddy Backup</label>',
+        '      <div class="form-text" id="hangar-buddy-switch-help">',
+        '        Two people who both run Hangar keep an encrypted off-site copy for each',
+        '        other. Adds the Buddy screen. Nothing is sent or received before you pair.',
+        '        <span x-show="buddyLocked">This machine&#39;s own configuration decides this.</span>',
+        '      </div>',
         '    </div>',
 
         // --- updates ------------------------------------------------------

@@ -282,7 +282,15 @@ test('REQUIREMENTS covers exactly the managed tools, in install order', () => {
     assert.deepEqual(P.TOOLS,
         ['restic', 'rclone', 'fuse3', 'rear', 'libvirt', 'unzip', 'curl']);
     assert.deepEqual(Object.keys(P.REQUIREMENTS).sort(),
-        ['curl', 'fuse3', 'libvirt', 'rclone', 'rear', 'restic', 'unzip']);
+        ['curl', 'fuse3', 'libvirt', 'rclone', 'rear', 'rest-server', 'restic', 'unzip']);
+    // Known, but never reported as missing: only someone who keeps a copy for a buddy
+    // needs it, and the Buddy screen asks for it by name.
+    assert.deepEqual(P.BUDDY_TOOLS, ['rest-server']);
+    for (const s of [{}, { buddyBackup: true }]) assert.ok(!P.toolsFor(s).includes('rest-server'));
+    assert.equal(P.planFor(['rest-server'], 'debian')[0].packages[0], 'restic-rest-server');
+    assert.equal(P.planFor(['rest-server'], 'fedora')[0].method, 'binary');
+    assert.match(P.binaryFallbackFor('rest-server', null, 'x86_64').url,
+        /restic\/rest-server\/releases\/download\/v0\.15\.0\/rest-server_0\.15\.0_linux_amd64\.tar\.gz$/);
 });
 
 test('REQUIREMENTS names a package for every family, and restic alone is mandatory', () => {

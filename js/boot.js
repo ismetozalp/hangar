@@ -7,6 +7,7 @@
         'html/modals/repo-edit.html',
         'html/modals/rclone-remote.html',
         'html/modals/job-edit.html',
+        'html/modals/buddy.html',
         'html/modals/restore.html',
         'html/modals/provision.html',
         'html/modals/recovery.html',
