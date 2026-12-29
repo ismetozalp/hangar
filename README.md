@@ -199,6 +199,76 @@ at the point where you choose:
 | **Jottacloud** | Works as a destination, but **Hangar cannot create the remote.** rclone has no `authorize` flow for it — verified, not assumed: `rclone authorize jottacloud` answers *"not supported by this backend"*. Generate a personal login token in Jottacloud's web interface, run **interactive** `rclone config` once, and Hangar will pick the remote up. Note that the non-interactive `rclone config create <name> jottacloud` **appears to succeed but leaves a remote with no token** — it will show up in Hangar's list and fail at backup time. Use interactive `rclone config`. |
 
 
+## Buddy Backup
+
+Two people who both run Hangar can keep an off-site copy for each other: a friend's
+machine instead of a cloud. Off by default. Switch on **Buddy Backup** in the
+settings of both machines, and a **Buddy** screen appears. While it is off there is no
+screen, no listener, no systemd unit and no account.
+
+1. The one who keeps copies says once how much space all buddies may use together, in
+   which folder, and on which addresses this machine is reached. Then they enter a
+   buddy's name and get a code. It works once, for ten minutes. Nobody can ask to be
+   added at any other time, and before the first buddy nothing listens at all.
+2. The other enters it, under **Buddy** or as a backend in **Add repository**.
+3. Both screens show the same twenty digits. Compare them by phone and accept.
+
+![The Buddy screen: a copy at a buddy with its last backup, and two copies kept for others with their space, age and a warning](screenshots/buddy.png)
+
+![The pairing dialog: the digits that both sides compare before the pairing is accepted](screenshots/buddy-pairing.png)
+
+What the sending side has then is an ordinary REST repository. Jobs, schedules,
+retention, history, the Logbook and restores work as with any other destination. The
+machines have to reach each other over a private network: Tailscale, NetBird,
+WireGuard or a LAN. Hangar listens on the addresses you choose, on **one TCP port for
+everyone** (28420), and refuses a public address or a wildcard. Each buddy has a
+password of their own that leads to a section of their own. Each pairing goes one way;
+pair a second time for the other direction.
+
+The space is shared. To keep one buddy from using all of it, give them a limit under
+**Edit**. Over that limit they are not let in until you raise it.
+
+The first copy can be made at home: choose the address of the VPN and of the LAN, back
+up, and move the machine. If an address changes, edit it under **Space** there and in
+the repository here.
+
+**After losing the machine**, install Hangar on a new one and ask your buddy for
+**Pair again**. The new machine gets the same copy with all its history, the old
+sign-in stops working, and you need nothing but the repository password. Without that
+password nobody can help you, your buddy included.
+
+### What it protects against
+
+| | |
+|---|---|
+| **Your machine is broken into** and the backups are deleted | Every stored file is put aside where the server cannot reach it, a few seconds after its snapshot. Whatever is removed stays there for 30 days and comes back with **Put back**. Nothing can be overwritten. |
+| … or your own retention is made to delete them, with many snapshots or false dates | The days are counted by the clock of the machine that keeps the copy, never by a date in a snapshot. If old snapshots disappear in bulk, Hangar warns there and drops nothing until someone answers. |
+| **The one who keeps the copy is curious**, or their machine is broken into | They have encrypted data and no key. They can still delete it, so this does not replace a local backup. |
+| **Buddies fill the disk** | One limit for all together, which counts what is held, and the last 2% of a disk, or the last GiB, are never given away. |
+| **The server program has a hole** | It is restic's own [rest-server](https://github.com/restic/rest-server), with an account of its own, no network besides the connections it is handed, no right to change a stored file, and no sight of the rest of the machine. In front of it is systemd's `systemd-socket-proxyd`. |
+| **Someone poses as the other machine** | Only its own certificate is accepted. Nothing is sent to anyone else, no password either. |
+| **Someone reads the code** | A second use cancels the pairing, and the digits would not be the same. The certificate in the code is checked before anything is sent. |
+
+What it does not do: if nobody notices for longer than the hold period, removed
+snapshots are gone. A file that was removed within seconds of its arrival may not have
+been put aside yet. One buddy can use up the shared space, and someone in your private
+network can keep the port busy; both delay backups and touch none.
+
+### Who cleans up, and when
+
+The key never leaves the sender, so only the sender can thin its snapshots: the
+retention of the job does it after each backup. The other side decides when that takes
+effect. Removing means losing one of two hard links; the other goes when the hold
+period is over.
+
+### Switching it off
+
+Stops the listener and the backups to a buddy, removes the units and the account, and
+deletes no stored copy: it stays in its folder, for root only, and is served again when
+you switch back on. **Unpair** asks whether to keep or delete it.
+
+---
+
 ## Recovering a whole machine, in practice
 
 Everything below was learned by running the drill against real hardware until it
@@ -386,6 +456,7 @@ Optional, installed on demand for the features that need them:
 |---|---|
 | `fuse3` | Browsing snapshots in the Logbook |
 | `rclone` | Off-site destinations rclone reaches and restic does not |
+| `rest-server`, `openssl` | Keeping a copy for a buddy. Sending one needs neither |
 | `rear` | Bare-metal rescue images |
 | `libvirt` | Backing up virtual machines, and the recovery drill |
 
@@ -434,7 +505,9 @@ sudo make uninstall
 
 Your configuration in `/etc/hangar` is deliberately left in place. Delete it
 yourself if you want it gone — and note that removing Hangar does **not** stop
-your backups, which is by design (see below).
+your backups, which is by design (see below). Copies you keep for a buddy are the
+exception: without Hangar nothing is accepted for them any more, so switch Buddy
+Backup off first, which also removes its units and its account.
 
 ---
 
@@ -468,14 +541,19 @@ retains.
 /etc/hangar/repos/<id>.env       storage keys for the rescue image, 0600 root:root
 /etc/hangar/jobs/<id>.json       job definition
 /etc/hangar/dr.json              disaster recovery configuration
+/etc/hangar/repos/<id>.pem       certificate of a buddy that keeps a copy for us
+/etc/hangar/buddy/_host.json     the space for buddies, addresses, certificate key, 0600
+/etc/hangar/buddy/<id>.json      a buddy we keep a copy for: name and password hash, 0600
+/var/lib/hangar/buddy/<id>.json  what is stored for them, and since when removed files are held
 /var/lib/hangar/state/<id>.json  last run record, survives reboot
 /run/hangar/mnt/<repo>           transient Logbook mount
 /usr/libexec/hangar/hangar-run   privileged backup runner
+/usr/libexec/hangar/hangar-buddy keeps copies for others, and pairs
 ```
 
 ### Settings that change what the screen offers
 
-`/etc/hangar/config.json` holds more than the settings form edits. Two of its
+`/etc/hangar/config.json` holds more than the settings form edits. Three of its
 keys are deployment choices, read when the page loads:
 
 - **`rescueImages`** (default `true`) — set to `false` on a machine that cannot
@@ -489,6 +567,19 @@ keys are deployment choices, read when the page loads:
   appliance or similar. hangar then never contacts GitHub, offers no installer
   and no update controls, and a missing tool is reported as a fault of the
   host's configuration rather than something hangar could fix.
+
+- **`buddyBackupLocked`** (default `false`) — set to `true` when the host decides
+  whether there is [Buddy Backup](#buddy-backup). The settings form then shows the
+  switch, `buddyBackup`, and does not change it. After changing `buddyBackup` in the
+  file, run `/usr/libexec/hangar/hangar-buddy apply`: it makes the units, the account and
+  the listener match, and is safe to run at any time.
+
+  Everything about a buddy is in `/etc/hangar/repos` (sending) and
+  `/etc/hangar/buddy` (keeping), written as whole files and read again at every start
+  of a server. A host can put both folders on an encrypted store. While a file cannot
+  be read, nothing is accepted, the screen says so, and nothing is
+  removed. A host that declares its accounts can create `hangar-buddy` itself; Hangar
+  only removes an account it has made.
 
 Keep the file world-readable (mode `0644`, as hangar writes it): it holds no
 secret, and Cockpit pages start with limited access, where a file only root can
@@ -607,6 +698,13 @@ export COCKPIT_CREDENTIALS_FILE="$HOME/cockpit-credentials.json"
 if it exists. Environment variables win over the file, so `COCKPIT_PASS=…` still
 overrides it for a one-off run. With neither, the suite **skips** rather than
 fails — a missing password is not a broken plugin.
+
+Buddy Backup has two suites of its own. `tests/integration/buddy-*.test.js` pairs two
+configurations on one machine with the real restic and rest-server and a stand-in for
+systemd. `node tests/e2e-buddy/run.mjs` does it with two containers, Fedora and Debian,
+that have their own systemd and Cockpit, and drives both pages: pairing, backup,
+restore, an attack, a full disk, an outage, a lost machine, off and on, and unpairing.
+It needs rootless podman, about 2 GB of memory, and skips (exit 2) without it.
 
 ---
 

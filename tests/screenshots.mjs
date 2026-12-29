@@ -12,7 +12,8 @@
 // dashboard that only ever shows green tells you nothing about what it looks like
 // when something breaks.
 //
-//   node tests/screenshots.mjs
+//   node tests/screenshots.mjs          all of them
+//   ONLY=buddy node tests/screenshots.mjs   only the Buddy screen, wide and narrow
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -217,6 +218,52 @@ async function shot(page, name, note) {
     console.log(`  ${name}.png  ${String(kb).padStart(4)} kB   ${note}`);
 }
 
+// Buddy Backup is off by default, so it gets a page of its own with the switch on.
+async function buddyShots(browser) {
+    const partner = (o) => Object.assign({ paused: false, heldFiles: 40, limitBytes: null, alerts: [] }, o);
+    const status = { enabled: true, server: true, hostname: 'attic',
+        host: { place: '/srv', spaceBytes: 1e12, used: 6.73e11, addresses: ['100.84.12.7', '192.168.1.20'], port: 28420,
+            holdDays: 30, staleDays: 7 }, alerts: [],
+        addresses: [{ address: '100.84.12.7', interface: 'tailscale0', vpn: true, main: true },
+            { address: '192.168.1.20', interface: 'eth0', vpn: false, main: true },
+            { address: '172.17.0.1', interface: 'docker0', vpn: false, main: false }],
+        sends: [{ repo: 'buddy-lena', name: 'lena-nas', jobs: ['off-site'], ready: true }],
+        partners: [
+            partner({ id: 'lena', name: 'Lena', live: 2.13e11, held: 1.9e10, snapshots: 74, lastReceived: agoSec(7) }),
+            partner({ id: 'office', name: 'Office', live: 4.2e11, held: 2.1e10, limitBytes: 5e11, snapshots: 31,
+                lastReceived: agoSec(24 * 9), alerts: [{ code: 'stale', level: 'warning', text: 'No new copy for more than 7 days.' }] })] };
+    const s = stub();
+    s.spawn = Object.assign({
+        'hangar-buddy status': JSON.stringify(status),
+        'hangar-buddy peer': JSON.stringify({ reachable: true, free: 6.6e11, used: 3.4e11, holdDays: 30 }),
+        'hangar-buddy invite': JSON.stringify({ id: 'mika', code: 'hangar-buddy-1.W1siMTAwLjg0LjEyLjciXSwyODQyMCwibm90LWEtcmVhbC1jb2RlIl0',
+            expires: now / 1000 + 600, addresses: ['100.84.12.7', '192.168.1.20'], port: 28420 }),
+        'hangar-buddy invitation': JSON.stringify({ state: 'request', name: 'mika-server', digits: '8336 2177 2133 3094 7563' })
+    }, s.spawn);
+    s.files['/etc/hangar/config.json'] = JSON.stringify(Object.assign(
+        JSON.parse(s.files['/etc/hangar/config.json'] || '{}'), { buddyBackup: true, updateRepo: '' }));
+    s.files['/var/lib/hangar/state/off-site.json'] = JSON.stringify({ status: 'ok', last_complete: { finished: agoSec(5) } });
+    for (const [suffix, width] of [['', 1440], ['-narrow', 390]]) {
+        const ctx = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 2 });
+        const page = await ctx.newPage();
+        await page.addInitScript((x) => { window.__hangarStub = x; }, s);
+        await page.goto(`http://127.0.0.1:${PORT}/index.html`, { waitUntil: 'networkidle' });
+        await page.click('.nav-pills .nav-link:has-text("Buddy")');
+        await page.waitForSelector('#hangar-buddy .badge:text-is("Reachable")');
+        await shot(page, 'buddy' + suffix, 'copies at a buddy, and copies kept for others');
+        await page.click('#hangar-buddy button:text-is("Space")');
+        await shot(page, 'buddy-space' + suffix, 'how much all buddies may use together');
+        await page.click('#hangar-buddy-dialog button:has-text("Cancel")');
+        await page.waitForTimeout(500);
+        await page.click('button:has-text("Keep a copy for a buddy")');
+        await page.fill('#hangar-buddy-name', 'Mika');
+        await page.click('button:has-text("Create code")');
+        await page.waitForSelector('#hangar-buddy-dialog p.fs-3');
+        await shot(page, 'buddy-pairing' + suffix, 'the digits both sides compare');
+        await ctx.close();
+    }
+}
+
 async function main() {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serve();
@@ -227,6 +274,8 @@ async function main() {
     await page.addInitScript((s) => { window.__hangarStub = s; }, stub());
 
     try {
+        await buddyShots(browser);
+        if (process.env.ONLY === 'buddy') return;
         await page.goto(`http://127.0.0.1:${PORT}/index.html`, { waitUntil: 'networkidle' });
         await page.waitForSelector('.hangar-shell', { timeout: 10000 });
         await page.waitForTimeout(1200);
