@@ -2192,3 +2192,12 @@ test('an unreadable cache is simply no cache, not a failed row', async () => {
     assert.equal(row.stats.size, 4096);
     assert.equal(row.busy, '');
 });
+
+test('the upload limit and the check interval survive the form, as numbers', () => {
+    const repo = Object.assign({ id: 'nas', kind: 'sftp', host: 'nas', path: '/b' },
+        { uploadLimit: 512, checkEveryDays: 14 });
+    assert.deepEqual(Ui.formStateToRepo('sftp', Ui.repoToFormState(repo)), repo);
+    assert.match(Ui.validateForm('sftp', form('sftp', { uploadLimit: 'fast' })).join(' '), /upload limit/i);
+    // A folder on this machine has no link to spare.
+    assert.equal(Ui.formStateToRepo('local', form('local', { uploadLimit: '5' })).uploadLimit, undefined);
+});

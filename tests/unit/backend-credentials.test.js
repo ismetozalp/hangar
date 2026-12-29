@@ -254,3 +254,10 @@ test('the rescue image takes the certificate file of the repository with it, onc
     c.form.extraCopyAsIs = '/etc/hangar/repos/off.pem';
     assert.deepEqual(c.config().extraCopyAsIs, ['/etc/hangar/repos/off.pem']);
 });
+
+test('a failed check is red on both screens although the snapshot was written', () => {
+    assert.equal(JobsUi.lastResultLabel({ status: 'check-failed' }).tone, 'failed');
+    const row = Overview.summarizeJob({}, { status: 'check-failed', kind: 'OK' }, null);
+    assert.equal(row.status, 'failed');
+    assert.match(row.detail, /snapshot was written/);
+});

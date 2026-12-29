@@ -285,8 +285,29 @@
                 hasTraversal(repo.caCertFile)))
                 problems.push('The certificate file must be a plain absolute path.');
         }
+        if (!blank(repo.uploadLimit) && uploadLimit(repo) === null)
+            problems.push('The upload limit must be a whole number of KiB per second, 1 or more.');
+
+        if (!blank(repo.checkEveryDays) && checkInterval(repo) === null)
+            problems.push('The interval of the regular check must be a whole number of days, from 1 to 3650.');
 
         return problems;
+    }
+
+    // KiB per second, the unit of restic's --limit-upload. null when it is not set
+    // or cannot be read.
+    function uploadLimit(repo) {
+        const text = str(repo && repo.uploadLimit).trim();
+        const n = /^\d+$/.test(text) ? Number(text) : 0;
+        return Number.isSafeInteger(n) && n > 0 ? n : null;
+    }
+
+    // Days between two regular checks after a backup, or null for none. Mirrored by
+    // check_interval() in libexec/hangar-run.
+    function checkInterval(repo) {
+        const text = str(repo && repo.checkEveryDays).trim();
+        const n = /^\d+$/.test(text) ? Number(text) : 0;
+        return n > 0 && n <= 3650 ? n : null;
     }
 
     // Text, or a whole number typed without quotes; anything else is no credential.
@@ -414,7 +435,7 @@
 
     const HangarRepos = {
         KINDS, SCHEMES, REQUIRED,
-        buildUrl, parseUrl, validate, envFor, spawnEnv, ENV_FIELDS, describe,
+        buildUrl, parseUrl, validate, envFor, spawnEnv, ENV_FIELDS, describe, uploadLimit, checkInterval,
         parseRcloneRemotes, listRcloneRemotes
     };
     root.HangarRepos = HangarRepos;

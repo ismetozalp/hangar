@@ -395,6 +395,13 @@
                 'The snapshot was written, but the command after the backup reported a problem. ' +
                 'The journal of the job names it.', 'retry');
 
+        case 'check-failed':
+            // Red although the snapshot exists: what it was added to may be damaged,
+            // and that is worth more attention than a backup that failed once.
+            return out(STATUS.FAILED, 'Backed up, but the check failed',
+                'The snapshot was written, but the regular check could not read the repository ' +
+                'back. Run Check on the Repositories screen; the journal of the job has the details.', 'retry');
+
         case 'failed':
             if (s.kind === 'CANCELLED')
                 return out(STATUS.CANCELLED, 'Cancelled', KIND_DETAIL.CANCELLED, null);
@@ -532,7 +539,8 @@
     // A run that WROTE something. 'prune-failed' is included deliberately: the
     // snapshot exists, so the destination accepted a write, which is exactly the
     // activity a provider's inactivity clock measures.
-    const WROTE = { ok: true, partial: true, 'prune-failed': true, 'hook-failed': true };
+    const WROTE = { ok: true, partial: true, 'prune-failed': true, 'hook-failed': true,
+        'check-failed': true };
 
     // The last run hangar can honestly call a success.
     //

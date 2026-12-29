@@ -225,6 +225,8 @@
         // Present on every backend, and empty by default: no size limit is the
         // default state and means hangar never deletes anything to save space.
         GUARD_FIELDS.forEach(function (n) { form[n] = ''; });
+        form.uploadLimit = '';
+        form.checkEveryDays = '';
         return form;
     }
 
@@ -262,6 +264,8 @@
         // x-model on a number produces a form that misbehaves in ways nobody can
         // see. It becomes a number again in formStateToRepo.
         GUARD_FIELDS.forEach(function (n) { form[n] = str(r[n]); });
+        form.uploadLimit = str(r.uploadLimit);
+        form.checkEveryDays = str(r.checkEveryDays);
         return form;
     }
 
@@ -296,6 +300,13 @@
         // number that protects their history when they put it back.
         const floor = floorValue(f.minSnapshots);
         if (floor !== null) repo.minSnapshots = floor;
+
+        // A number once it is one, and otherwise as typed for validate() to report.
+        // A folder on this machine is not reached over a network.
+        const rate = trimmed(f.uploadLimit);
+        if (rate !== '' && k !== 'local') repo.uploadLimit = Repos.uploadLimit(f) || rate;
+        const days = trimmed(f.checkEveryDays);
+        if (days !== '') repo.checkEveryDays = Repos.checkInterval(f) || days;
 
         return repo;
     }

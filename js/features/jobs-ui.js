@@ -1009,6 +1009,8 @@
             return { tone: 'partial', text: 'Backed up, but thinning failed' };
         case 'hook-failed':
             return { tone: 'partial', text: 'Backed up, but the command after it reported a problem' };
+        case 'check-failed':
+            return { tone: 'failed', text: 'Backed up, but the check of the repository found a problem' };
         case 'failed': {
             // The kind is an internal enum: "Failed (AUTH_EXPIRED)" tells a user
             // nothing they can act on, and the Overview already knows how to say

@@ -108,3 +108,36 @@ test('retention works with a sign-in and a private certificate, and a refusal is
         assert.equal(h.state().status, 'prune-failed');
         assert.equal(count(h), 2);
     }));
+
+test('the regular check reads data back, restores a sample and is not repeated early', { skip }, () =>
+    withServer({ checkEveryDays: 7, uploadLimit: 100000 }, async (h) => {
+        assert.equal(h.run().status, 0);
+        assert.equal(h.state().check.ok, true);
+        assert.equal(h.state().check.restored_bytes, 3 << 20);
+        assert.equal(h.run().status, 0);
+        assert.equal(h.state().check, undefined, 'checked again before it was due');
+    }));
+
+test('a damaged repository turns the job red although the snapshot was written', { skip }, () =>
+    withServer({ checkEveryDays: 7 }, async (h) => {
+        assert.equal(h.run().status, 0);
+        // Rot, not loss: every pack is still there with its size, and prune, which
+        // only looks at names and sizes, is content with it.
+        const data = h.at('srv/me/data');
+        for (const sub of fs.readdirSync(data))
+            for (const f of fs.readdirSync(path.join(data, sub))) {
+                const file = path.join(data, sub, f);
+                const bytes = fs.readFileSync(file);
+                bytes[bytes.length >> 1] ^= 0xff;
+                fs.writeFileSync(file, bytes);
+            }
+        fs.rmSync(h.at('state/check-rest.json'));
+        const job = JSON.parse(fs.readFileSync(h.at('jobs/j.json'), 'utf8'));
+        fs.writeFileSync(h.at('jobs/j.json'), JSON.stringify(Object.assign(job, { retention: null })));
+        const res = h.run();
+        assert.equal(res.status, 5, res.stderr);
+        assert.equal(h.state().status, 'check-failed');
+        assert.ok(h.state().snapshot);
+        // Still due: a broken repository is not given a week of silence.
+        assert.equal(h.run().status, 5);
+    }));

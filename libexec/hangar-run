@@ -15,6 +15,7 @@
 #   2  backup failed
 #   3  retention/prune failed after a successful backup
 #   4  a hook failed
+#   5  the regular check after a successful backup found a problem
 # 130  the run was stopped by a signal
 #
 # NOTE on restic exit 3: the snapshot IS written; some files could not be read.
@@ -32,10 +33,12 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 CONF_DIR = os.environ.get("HANGAR_CONF_DIR", "/etc/hangar")
@@ -366,6 +369,19 @@ def repo_url(repo):
         # remote. The root of a remote is "rclone:name:", never "rclone:name".
         return "rclone:%s:%s" % (repo["remote"], repo.get("prefix") or "")
     die(1, "unknown repository kind", kind=kind)
+
+
+def upload_limit(repo):
+    """Mirror of HangarRepos.uploadLimit: KiB per second, or None."""
+    value = repo.get("uploadLimit")
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9]+", text) and 0 < int(text) < 2 ** 53:
+        return int(text)
+    # The backup matters more than the speed it runs at.
+    log("warning", "the upload limit is not a whole number and is ignored", limit=text)
+    return None
 
 
 # Mirror of ENV_FIELDS in js/core/repos.js: the names the repository form saves.
@@ -1401,12 +1417,16 @@ def build_plan(job, repo):
     # would fail every night while the same command typed at a shell worked.
     base = ["restic", "-r", url, "--password-file", pwfile,
             "--cache-dir", RESTIC_CACHE_DIR]
+    limit = upload_limit(repo)
+    if limit:
+        base += ["--limit-upload", str(limit)]
+
     backup = base + ["backup", "--json"] + flags + paths
     for tag in str_list(job.get("tags"), "tags", job.get("id")):
         backup.extend(["--tag", tag])
 
     plan = {
-        "backup": backup, "forget": None, "guard": None, "env": backend_env(repo),
+        "backup": backup, "forget": None, "guard": None, "check": None, "env": backend_env(repo),
         "sources": sources, "pre": pre, "post": post, "warnings": warnings,
     }
     ret = retention_args(job.get("retention"))
@@ -1430,6 +1450,17 @@ def build_plan(job, repo):
         guard["forget"] = base + ["forget", "--json", "--prune"]
         plan["guard"] = guard
 
+    days = check_interval(repo)
+    if days:
+        # A different random part each time, so that a repository of any size is
+        # read through in the course of time without a full download.
+        plan["check"] = {
+            "days": days,
+            "check": base + ["check", "--json", "--read-data-subset", CHECK_SUBSET],
+            "ls": base + ["ls", "--json"],
+            "dump": base + ["dump"],
+        }
+
     # Last gate before anything is executed. Every volume name, container name,
     # domain name, dump command and discovered path has arrived here through a
     # different route; this is the one place that holds all of them at once.
@@ -1439,6 +1470,9 @@ def build_plan(job, repo):
     if plan["guard"]:
         for key in ("stats", "snapshots", "forget"):
             check_argv(plan["guard"][key], "guard-" + key)
+    if plan["check"]:
+        for key in ("check", "ls", "dump"):
+            check_argv(plan["check"][key], "check-" + key)
     for st in pre + post:
         check_argv(st["argv"], "step", source=st.get("source"))
         if st.get("capture") is not None:
@@ -1949,6 +1983,131 @@ def list_snapshots(guard, env):
     return [s for s in doc if isinstance(s, dict)]
 
 
+# ---- the regular check --------------------------------------------------------
+#
+# A copy somewhere else is only worth something if it can be read back, and the
+# worst moment to find out is the day it is needed. Off unless the repository has
+# `checkEveryDays`. Two steps, both through the way a restore would go: restic
+# checks the structure and reads a random part of the data, and then one random
+# file of the new snapshot is restored into nothing and its size compared.
+
+CHECK_SUBSET = "5%"
+SAMPLE_MAX_BYTES = 256 * 1024 * 1024
+
+
+def check_interval(repo):
+    """Mirror of HangarRepos.checkInterval: whole days, or None for no check."""
+    value = repo.get("checkEveryDays")
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9]+", text) and 0 < int(text) <= 3650:
+        return int(text)
+    log("warning", "the interval of the regular check is not a number of days and is ignored",
+        interval=text)
+    return None
+
+
+def sample_file(argv, env):
+    """One random file of a snapshot as (path, size), or None when it has none.
+
+    Reservoir sampling over the stream: a snapshot can hold millions of files, and
+    every one of them has the same chance without the list being kept.
+    """
+    chosen, seen = None, 0
+    proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    try:
+        for line in proc.stdout:
+            try:
+                node = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(node, dict) or node.get("type") != "file":
+                continue
+            size, path = node.get("size"), node.get("path")
+            if not is_number(size) or not 0 < size <= SAMPLE_MAX_BYTES or not isinstance(path, str):
+                continue
+            seen += 1
+            if random.randrange(seen) == 0:
+                chosen = (path, size)
+        proc.wait()
+    except BaseException:
+        stop_restic(proc)
+        raise
+    return chosen if proc.returncode == 0 else None
+
+
+def restore_sample(argv, env):
+    """Restore one file into nothing; return (exit code, bytes, stderr).
+
+    restic verifies the hash of every blob it hands out, so the right number of
+    bytes and exit 0 mean that the file came back as it was stored.
+    """
+    count = 0
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr:
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=stderr)
+        try:
+            for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
+                count += len(chunk)
+            proc.wait()
+        except BaseException:
+            stop_restic(proc)
+            raise
+        stderr.seek(0)
+        return proc.returncode, count, stderr.read()
+
+
+def run_regular_check(plan, env, repo_id, snapshot):
+    """Check the repository when it is due; return the record, or None.
+
+    A repository that cannot be reached or is locked says nothing about the data,
+    so the check stays due and the next run tries again.
+    """
+    if not plan:
+        return None
+    path = os.path.join(STATE_DIR, "check-%s.json" % repo_id)
+    last = read_previous(path)
+    if last.get("ok") is True and is_number(last.get("at")) and \
+            0 <= time.time() - last["at"] < plan["days"] * 86400:
+        return None
+
+    code, _summary, _errors, stderr = stream_restic(plan["check"], env, "regular check")
+    if code == EXIT_CANCELLED:
+        raise Interrupted(None)
+    kind = classify_run(code, stderr)
+    if kind in ("NETWORK", "REPO_LOCKED", "AUTH_EXPIRED"):
+        log("warning", "the regular check could not run and stays due", kind=kind)
+        return None
+    record = {"at": time.time(), "ok": code == 0}
+    if code != 0:
+        record["error"] = "restic check found a problem (exit %d)" % code
+    elif snapshot:
+        sample = sample_file(plan["ls"] + [snapshot], env)
+        if sample:
+            code, count, stderr = restore_sample(plan["dump"] + [snapshot, sample[0]], env)
+            if code == EXIT_CANCELLED:
+                raise Interrupted(None)
+            if classify_run(code, stderr) in ("NETWORK", "AUTH_EXPIRED"):
+                log("warning", "the sample restore could not run and stays due")
+                return None
+            if code != 0 or count != sample[1]:
+                record.update(ok=False, error="restoring a sample file failed")
+                log("error", "restoring a sample file failed", file=sample[0],
+                    expected_bytes=sample[1], got_bytes=count, exit_code=code)
+            else:
+                record["restored_bytes"] = count
+    try:
+        os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(record, fh, sort_keys=True)
+            fh.write("\n")
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        log("warning", "could not record the regular check", error=str(e))
+    return record
+
+
 def short_id_of(snapshot):
     sid = snapshot.get("short_id")
     if isinstance(sid, str) and sid:
@@ -2345,6 +2504,12 @@ def run_job(argv, run):
             # `unreadable`, while the shortfall has no other field the UI reads.
             record["status"] = "size-limit-exceeded"
 
+    check = run_regular_check(plan["check"], env, repo_id, record["snapshot"])
+    if check:
+        record["check"] = check
+        if not check["ok"]:
+            record["status"] = "check-failed"
+
     # Before the post hook, which may read the record or outlive this process. A
     # hook that fails is added to it in main().
     run["post"] = True
@@ -2356,6 +2521,9 @@ def run_job(argv, run):
         # clean run, or nobody will look until the service is missed.
         die(4, "source post-command failed", count=post_failures,
             snapshot=record.get("snapshot"))
+    if record["status"] == "check-failed":
+        die(5, "the regular check after a successful backup found a problem",
+            error=check["error"], snapshot=record.get("snapshot"))
     log("info", "backup complete", status=record["status"], snapshot=record.get("snapshot"))
     return 0
 
