@@ -670,9 +670,11 @@ test('the restore dialog computes its plan from its own state', () => {
     const d = UI.hangarRestore();
     d.selection = SEL;
     d.snapshot = 'abc';
+    assert.equal(d.plan().valid, false, 'an alternate restore needs a chosen target');
+    d.target = '/root/restore';
     const plan = d.plan();
     assert.equal(plan.valid, true);
-    assert.equal(plan.target, UI.DEFAULT_RESTORE_TARGET);
+    assert.equal(plan.target, '/root/restore');
 });
 
 test('the restore dialog reports problems instead of enabling the button', () => {

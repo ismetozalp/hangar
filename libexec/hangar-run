@@ -36,6 +36,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 CONF_DIR = os.environ.get("HANGAR_CONF_DIR", "/etc/hangar")
@@ -359,14 +360,14 @@ ENV_FIELDS = {
     "azure": {"accountName": "AZURE_ACCOUNT_NAME", "accountKey": "AZURE_ACCOUNT_KEY"},
     "gs": {"projectId": "GOOGLE_PROJECT_ID"},
 }
-ENV_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+EXTRA_ENV_FIELDS = {"s3": {"AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"}}
 
 
 def backend_env(repo):
     """Mirror of HangarRepos.envFor: the credentials restic reads from its environment.
 
-    The form saves its own field names; a hand-written file can carry a
-    `credentials` map of environment names. Both work, and the form's fields win.
+    The selected backend determines which environment names a repository owns.
+    The form's fields override the corresponding entries in a credentials map.
     """
     def text(value):
         # Text, or a whole number typed without quotes. Same rules as
@@ -375,15 +376,18 @@ def backend_env(repo):
             value = int(value)
         if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2 ** 53:
             return str(value)
-        return value if isinstance(value, str) and value.strip(" \t\r\n\f\v") else ""
+        return value if isinstance(value, str) and NUL not in value and value.strip(" \t\r\n\f\v") else ""
 
+    kind = repo.get("kind")
+    fields = ENV_FIELDS.get(kind, {})
+    allowed = set(fields.values()) | EXTRA_ENV_FIELDS.get(kind, set())
     env = {}
     creds = repo.get("credentials")
     if isinstance(creds, dict):
         for name, value in creds.items():
-            if ENV_NAME_RE.fullmatch(name) and text(value):
+            if name in allowed and text(value):
                 env[name] = text(value)
-    for field, name in ENV_FIELDS.get(repo.get("kind", "local"), {}).items():
+    for field, name in fields.items():
         if text(repo.get(field)):
             env[name] = text(repo[field])
     return env
@@ -1384,9 +1388,10 @@ def build_plan(job, repo):
     base = ["restic", "-r", url, "--password-file", pwfile,
             "--cache-dir", RESTIC_CACHE_DIR]
 
-    backup = base + ["backup", "--json"] + flags + paths
+    backup = base + ["backup", "--json"] + flags
     for tag in str_list(job.get("tags"), "tags", job.get("id")):
         backup.extend(["--tag", tag])
+    backup.extend(["--"] + paths)
 
     plan = {
         "backup": backup, "forget": None, "guard": None, "env": backend_env(repo),
@@ -1703,10 +1708,16 @@ def stream_restic(argv, env, label):
     new ones between releases and a backup must not fail because we did not
     recognise a progress message.
     """
+    # Keep stdout streaming while stderr can always drain to a private file.
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr:
+        return stream_restic_output(argv, env, label, stderr)
+
+
+def stream_restic_output(argv, env, label, stderr):
     log("info", "starting %s" % label)
     try:
         proc = subprocess.Popen(
-            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            argv, env=env, stdout=subprocess.PIPE, stderr=stderr,
             text=True, bufsize=1,
         )
     except (OSError, ValueError) as e:
@@ -1766,8 +1777,9 @@ def stream_restic(argv, env, label):
         stop_restic(proc)
         raise
 
-    stderr_text = proc.stderr.read() or ""
     proc.wait()
+    stderr.seek(0)
+    stderr_text = stderr.read()
     code = proc.returncode
 
     for eline in stderr_text.splitlines():
@@ -1812,8 +1824,7 @@ def run_reader(argv, env):
     try:
         out, err = proc.communicate()
     except BaseException:
-        proc.kill()
-        proc.wait()
+        stop_restic(proc)
         raise
     return proc.returncode, out or "", err or ""
 
@@ -2210,8 +2221,8 @@ def run_job(argv, run):
         sys.stdout.write("\n")
         return 0
 
-    env = dict(os.environ)
-    env.update(plan["env"])
+    hook_env = dict(os.environ)
+    env = {**hook_env, **plan["env"]}
 
     started = time.time()
     repository = repository_identity(repo_id, repo_url(repo))
@@ -2227,7 +2238,7 @@ def run_job(argv, run):
     # Before the pre hook: a dump can take long, and a run stopped then must be
     # recorded as stopped.
     install_signal_handlers()
-    run_hook("pre", hooks.get("pre"), env)
+    run_hook("pre", hooks.get("pre"), hook_env)
 
     # try/finally, not sequence: whether the pre steps fail, the backup fails or
     # restic is killed outright, the containers still have to be started again
@@ -2236,7 +2247,7 @@ def run_job(argv, run):
     interrupted = None
     stopped_in_cleanup = None
     try:
-        run_pre_steps(plan["pre"], env)
+        run_pre_steps(plan["pre"], hook_env)
         code, summary, errors, stderr_text = stream_restic(plan["backup"], env, "backup")
     except Interrupted as e:
         # Folded into restic's own "cancelled" code rather than a new exit status:
@@ -2245,7 +2256,7 @@ def run_job(argv, run):
         interrupted = e
         code, summary, errors, stderr_text = EXIT_CANCELLED, None, [], ""
     finally:
-        post_failures, stopped_in_cleanup = run_post_steps(plan["post"], env)
+        post_failures, stopped_in_cleanup = run_post_steps(plan["post"], hook_env)
 
     kind = classify_run(code, stderr_text)
 
@@ -2306,7 +2317,7 @@ def run_job(argv, run):
             record["prune_kind"] = classify_run(fcode, fstderr)
             run["post"] = True
             write_state(job_id, record)
-            run_hook("post", hooks.get("post"), env)
+            run_hook("post", hooks.get("post"), hook_env)
             die(3, "retention/prune failed after a successful backup", exit_code=fcode)
 
     # After the retention forget, deliberately: retention is the policy the user
@@ -2332,7 +2343,7 @@ def run_job(argv, run):
     # hook that fails is added to it in main().
     run["post"] = True
     write_state(job_id, record)
-    run_hook("post", hooks.get("post"), env)
+    run_hook("post", hooks.get("post"), hook_env)
     if post_failures:
         # The snapshot is written and recorded, so this is not a backup failure —
         # but a container that did not come back up must not be reported as a

@@ -38,7 +38,7 @@
     // user has to reach for.
     const RESTORE_MODES = ['alternate', 'original'];
     const DEFAULT_RESTORE_MODE = 'alternate';
-    const DEFAULT_RESTORE_TARGET = '/var/tmp/hangar-restore';
+    const DEFAULT_RESTORE_TARGET = '';
 
     const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
         'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

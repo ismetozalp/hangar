@@ -64,13 +64,13 @@
                             <div class="flex-grow-1">
                                 <input id="hangar-restore-target" class="form-control hangar-mono"
                                    type="text" x-model="target" spellcheck="false"
-                                   autocomplete="off" placeholder="/var/tmp/hangar-restore">
+                                   autocomplete="off" placeholder="/path/to/private/restore-directory">
                             </div>
                             <button type="button" class="btn btn-outline-secondary text-nowrap align-self-start"
                                     @click="browseTarget()" aria-label="Browse for the restore destination">Browse…</button>
                         </div>
                         <div class="form-text">
-                            An absolute path. The snapshot's directory structure is recreated below it.
+                            Choose an absolute path in a private directory. Hangar recreates the snapshot’s directory structure below it.
                         </div>
                     </div>
 

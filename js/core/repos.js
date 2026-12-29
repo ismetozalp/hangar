@@ -73,7 +73,9 @@
     const FIELD_ARTICLE = { endpoint: 'an' };
 
     const ID_RE = /^[a-z0-9-]+$/;
-    const ENV_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*$/;
+    const EXTRA_ENV_FIELDS = {
+        s3: ['AWS_SESSION_TOKEN', 'AWS_REGION', 'AWS_DEFAULT_REGION']
+    };
 
     function fail(message, detail) {
         throw Errors.create(Errors.KIND.GENERIC, message, detail === undefined ? null : detail);
@@ -291,18 +293,20 @@
     function envFor(repo) {
         const env = {};
         if (!repo || typeof repo !== 'object') return env;
+        const kind = str(repo.kind);
+        if (!Object.hasOwn(ENV_FIELDS, kind)) return env;
+        const map = ENV_FIELDS[kind];
+        const allowed = new Set([...Object.values(map), ...(EXTRA_ENV_FIELDS[kind] || [])]);
         const extra = repo.credentials;
         if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
             Object.keys(extra).forEach((name) => {
                 const v = credentialText(extra[name]);
-                if (ENV_NAME_RE.test(name) && v !== '') env[name] = v;
+                if (allowed.has(name) && v !== '' && !v.includes(String.fromCharCode(0))) env[name] = v;
             });
         }
-        const map = ENV_FIELDS[str(repo.kind)];
-        if (!map) return env;
         Object.keys(map).forEach((field) => {
             const v = credentialText(repo[field]);
-            if (v !== '') env[map[field]] = v;
+            if (v !== '' && !v.includes(String.fromCharCode(0))) env[map[field]] = v;
         });
         return env;
     }

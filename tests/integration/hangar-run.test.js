@@ -65,11 +65,21 @@ test('builds a backup command for a local repository', () => {
         assert.equal(p.backup[2], '/srv/backup');
         assert.ok(p.backup.includes('backup'));
         assert.ok(p.backup.includes('--json'));
-        assert.ok(p.backup.includes('/home'));
-        assert.ok(p.backup.includes('/etc'));
+        assert.deepEqual(p.backup.slice(-3), ['--', '/home', '/etc']);
         assert.ok(p.backup.includes('--exclude'));
         assert.ok(p.backup.includes('*.tmp'));
     });
+});
+
+test('drains Restic stderr while reading the backup summary', () => {
+    const script = `import runpy, sys
+runner = runpy.run_path(sys.argv[1])
+code, summary, _, diagnostic = runner["stream_restic"](
+    [sys.executable, "-c", 'import json, sys; sys.stderr.write("x" * 256000); print(json.dumps({"message_type": "summary"}))'],
+    None, "backup")
+assert code == 0 and summary["message_type"] == "summary" and len(diagnostic) == 256000
+`;
+    execFileSync('python3', ['-c', script, HELPER], { timeout: 5000, stdio: 'pipe' });
 });
 
 test('password file falls back to the on-disk key when no credential is present', () => {
@@ -212,10 +222,10 @@ test('a job naming a nonexistent repository is a configuration error', () => {
 
 test('backend credentials are exported as environment, never as CLI arguments', () => {
     // Anything on argv is visible in `ps` to every user on the box.
-    const repo = Object.assign({}, LOCAL_REPO, {
-        id: 'main',
+    const repo = {
+        id: 'main', kind: 's3', endpoint: 'backup.example', bucket: 'snapshots',
         credentials: { AWS_ACCESS_KEY_ID: 'AKIA', AWS_SECRET_ACCESS_KEY: 'shhh' }
-    });
+    };
     withConfig([repo], [SIMPLE_JOB], (dir) => {
         const p = plan(dir, 'nightly');
         // Names only: a printed plan ends up in bug reports.
@@ -1055,7 +1065,7 @@ const CREDENTIAL_REPOS = {
     'a hand-written map': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b',
         credentials: { AWS_ACCESS_KEY_ID: 'AKIA', AWS_SECRET_ACCESS_KEY: 'shhh' } },
     'both, where the form wins': Object.assign(formRepo('s3', S3_FIELDS),
-        { credentials: { AWS_ACCESS_KEY_ID: 'old', AWS_SESSION_TOKEN: 'tok' } }),
+        { credentials: { AWS_ACCESS_KEY_ID: 'old', AWS_SESSION_TOKEN: 'tok', B2_ACCOUNT_KEY: 'other-backend', HANGAR_TEST_SETTING: 'unrelated' } }),
     'unusable values': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b', accessKeyId: '  ',
         credentials: { 'A=B': 'x', AWS_SESSION_TOKEN: null, AWS_PROFILE: '', AWS_REGION: ['x'], AWS_OK: true } },
     'values the two languages could read differently': { id: 'main', kind: 'b2', bucket: 'b',
@@ -1066,12 +1076,15 @@ const CREDENTIAL_REPOS = {
 
 for (const [name, repo] of Object.entries(CREDENTIAL_REPOS)) {
     test('restic gets the same credentials from the runner as from the page: ' + name, async () => {
-        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_'];
+        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_', 'HANGAR_TEST_SETTING'];
         const stub = `#!/bin/sh
 env | grep -E '^(${names.join('|')}|A=)' | sort > "$HANGAR_CONF_DIR/env.$(echo "$*" | grep -q ' forget ' && echo forget || echo backup)"
 echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
 `;
+        const hook = (phase) =>
+            `env | grep -E '^(${names.join('|')})' > "$HANGAR_CONF_DIR/env.${phase}" || true`;
         const job = { id: 'vols', repo: 'main', retention: { daily: 7 },
+            hooks: { pre: hook('pre'), post: hook('post') },
             sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
         await withStubHost(job, { restic: stub }, async (host) => {
             for (const k of Object.keys(host.env)) if (names.some((n) => k.startsWith(n))) delete host.env[k];
@@ -1083,6 +1096,9 @@ echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
             for (const op of ['backup', 'forget']) {
                 const got = fs.readFileSync(path.join(host.dir, 'env.' + op), 'utf8').split('\n').filter(Boolean);
                 assert.deepEqual(got.sort(), want.slice().sort(), op);
+            }
+            for (const op of ['pre', 'post']) {
+                assert.equal(fs.readFileSync(path.join(host.dir, 'env.' + op), 'utf8'), '', op);
             }
             assert.ok(!/shhh/.test(res.stderr + res.stdout), 'a secret reached the journal');
         });
