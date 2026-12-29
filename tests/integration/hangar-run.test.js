@@ -1298,3 +1298,27 @@ ${SUMMARY}
         assert.equal(host.state().prune_kind, 'CANCELLED');
     });
 });
+
+// The page describes and accepts both spellings of a retention setting. A runner that
+// knew only one of them ignored the other and deleted what it was there to keep.
+test('every spelling of a retention setting the page accepts keeps the same snapshots', () => {
+    const policies = [{ keepDaily: 30, monthly: 2 }, { keepLast: 3 }, { keepWithin: ' 7d ', last: 1 }, { keepTag: 'gold', daily: 7 },
+        { tag: ['a', ' b '], keepYearly: 5 }, { daily: 7, keepDaily: 1 }, { keepHourly: 0, weekly: 4, tags: ' x ' },
+        { keepWeekly: 4, keepMonthly: 6 }];
+    policies.forEach((p) => assert.deepEqual(Retention.validate(p), [], JSON.stringify(p)));
+    const jobs = policies.map((retention, i) => Object.assign({}, SIMPLE_JOB, { id: 'r' + i, retention }));
+    withConfig([LOCAL_REPO], jobs, (dir) => {
+        policies.forEach((p, i) => {
+            const forget = plan(dir, 'r' + i).forget;
+            assert.deepEqual(forget.slice(forget.indexOf('--prune') + 1), Retention.toArgs(p), JSON.stringify(p));
+        });
+    });
+});
+
+test('a retention setting that is not understood is refused, not passed over', () => {
+    const job = Object.assign({}, SIMPLE_JOB, { retention: { wekly: 52, daily: 7 } });
+    assert.ok(Retention.validate(job.retention).length);
+    withConfig([LOCAL_REPO], [job], (dir) => {
+        assert.throws(() => plan(dir, job.id), /unknown retention setting/);
+    });
+});

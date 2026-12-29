@@ -909,11 +909,42 @@ def build_sources(sources):
     return out
 
 
+# Mirror of ALIASES in js/core/retention.js. The page accepts both spellings.
+RETENTION_ALIASES = {
+    "keepLast": "last", "keepHourly": "hourly", "keepDaily": "daily", "keepWeekly": "weekly",
+    "keepMonthly": "monthly", "keepYearly": "yearly", "keepWithin": "within", "keepTag": "tags", "tag": "tags",
+}
+RETENTION_KEYS = ("last", "hourly", "daily", "weekly", "monthly", "yearly", "within", "tags")
+
+
+def normalize_retention(policy):
+    """Mirror of split() in js/core/retention.js: every setting under its short name.
+
+    A setting that is not understood is never passed over. The rest of the policy
+    would then delete exactly the snapshots that setting was there to keep.
+    """
+    norm = {key: policy[key] for key in RETENTION_KEYS if key in policy}
+    for key, value in policy.items():
+        if key in RETENTION_KEYS:
+            continue
+        name = RETENTION_ALIASES.get(key)
+        if not name:
+            die(1, "unknown retention setting — refusing to prune", setting=str(key))
+        norm.setdefault(name, value)
+    if isinstance(norm.get("within"), str):
+        norm["within"] = norm["within"].strip()
+    if isinstance(norm.get("tags"), str):
+        norm["tags"] = [norm["tags"]]
+    norm["tags"] = [t for t in (s.strip() for s in str_list(norm.get("tags"), "retention.tags", "-")) if t]
+    return norm
+
+
 def retention_args(policy):
     if not policy:
         return []
     if not isinstance(policy, dict):
         die(1, "retention policy must be an object", retention=str(policy))
+    policy = normalize_retention(policy)
     args = []
     for key, flag in (
         ("last", "--keep-last"),
@@ -924,11 +955,13 @@ def retention_args(policy):
         ("yearly", "--keep-yearly"),
     ):
         val = policy.get(key)
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)      # 7.0 is 7 to the page, and an error to restic
         if val:
             args.extend([flag, str(val)])
     if policy.get("within"):
         args.extend(["--keep-within", str(policy["within"])])
-    for tag in str_list(policy.get("tags"), "retention.tags", "-"):
+    for tag in policy["tags"]:
         args.extend(["--keep-tag", tag])
     if not args:
         # A policy that keeps nothing would delete every snapshot. Refuse loudly.
