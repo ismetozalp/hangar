@@ -561,8 +561,14 @@
     // the editor open", and it answers 'filesystem' whenever there is one — so a
     // job mixing files with volumes would run here against the file paths alone
     // and report a success for a snapshot that is missing the volumes.
+    //
+    // Nor a job with commands of its own: only hangar-run runs those, and a backup
+    // without the dump they make would be reported as a success. Nor one with more
+    // than one exclude file, as only the first would be used here.
     function runsInBrowser(job) {
-        return objectSources(job).every(isFilesystem);
+        const hooks = (job && isObj(job.hooks)) ? job.hooks : {};
+        return objectSources(job).every(isFilesystem) && !hooks.pre && !hooks.post &&
+            mergeFilesystemSources(job).excludeFile.length <= 1;
     }
 
     function containerFieldsFrom(source) {
