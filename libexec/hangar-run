@@ -2349,6 +2349,23 @@ def main(argv):
         die(EXIT_CANCELLED, "backup was interrupted", signal=e.signum, kind="CANCELLED")
 
 
+def refuse_when_buddy_is_off(repo):
+    """Nothing goes to a buddy while Buddy Backup is switched off.
+
+    The timers are stopped then as well. This is for the run someone starts by hand,
+    and for a settings file that was changed without telling hangar.
+    """
+    if not repo.get("buddy"):
+        return
+    try:
+        with open(os.path.join(CONF_DIR, "config.json"), encoding="utf-8") as fh:
+            settings = json.load(fh)
+    except (OSError, ValueError):
+        settings = None
+    if not isinstance(settings, dict) or settings.get("buddyBackup") is not True:
+        die(1, "Buddy Backup is switched off in Hangar's settings, so nothing is sent")
+
+
 def run_job(argv, run):
     if len(argv) < 2:
         die(1, "usage: hangar-run <job-id> [--print-plan]")
@@ -2391,6 +2408,7 @@ def run_job(argv, run):
 
     started = time.time()
     repository = repository_identity(repo_id, repo_url(repo))
+    refuse_when_buddy_is_off(repo)
     run["job"] = job_id
     last_complete = read_previous(
         os.path.join(STATE_DIR, "%s.json" % job_id)).get("last_complete")

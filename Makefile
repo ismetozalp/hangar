@@ -113,7 +113,7 @@ install:
 	@find $(INSTALL_DIR) -name __pycache__ -type d -prune -exec rm -rf {} +
 	@rm -rf $(INSTALL_DIR)/COVERAGE.html $(INSTALL_DIR)/coverage
 	install -d $(LIBEXEC)
-	@if [ -f libexec/hangar-run ]; then install -m 0755 libexec/hangar-run $(LIBEXEC)/hangar-run; fi
+	@for h in hangar-run hangar-buddy; do if [ -f libexec/$$h ]; then install -m 0755 libexec/$$h $(LIBEXEC)/$$h; fi; done
 	install -d -m 0755 $(SYSCONF)
 	install -d -m 0700 $(SYSCONF)/repos
 	# restic finds its cache from $$XDG_CACHE_HOME or $$HOME, and the systemd units

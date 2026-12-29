@@ -1,0 +1,2048 @@
+#!/usr/bin/python3
+# hangar-buddy — keeps encrypted copies for others who run Hangar, and pairs with them.
+#
+# The sending side needs almost nothing: a paired buddy is an ordinary REST
+# repository, and hangar-run backs up to it. This file is the other side.
+#
+# It is not a server. ONE process of restic's own rest-server serves all buddies, on
+# one port, with a password for each that leads to a section of its own. There is one
+# folder and one amount of space for all of them. This helper runs as root, writes the
+# units, and looks after what is stored:
+#
+#   hangar-buddy-door      the port, on the chosen addresses only. systemd's own
+#                          systemd-socket-proxyd, which hands every connection on.
+#   hangar-buddy-server    rest-server, on a socket in the file system.
+#   hangar-buddy-arrived   puts new files aside as soon as a snapshot has arrived.
+#   hangar-buddy-watch     checks sizes, ages and warnings every ten minutes.
+#   hangar-buddy-code      takes the password of a pairing code away after ten minutes.
+#
+# A buddy may delete in their own section, because only they have the key and so only
+# they can thin their snapshots. What makes that safe is that nothing is really gone:
+# every stored file has a second name, a hard link in a folder the server cannot see.
+# What a buddy removes stays there for the hold period, counted in days by the clock of
+# THIS machine and never by a date in a snapshot. So a sender that was broken into
+# cannot destroy its history, neither by forgetting it nor with false dates that make
+# its own retention do it. The files of a restic repository never change and are named
+# after their content, so everything removed can simply be linked back.
+#
+# If files cannot be put aside for someone, their password stops working.
+#
+# Everything configured is in CONF_DIR/buddy: _host.json for this machine and ID.json for
+# each buddy. While one cannot be read, nothing is accepted and nothing is removed.
+#
+# Exit: 0 done, 1 refused or failed with the reason on stderr.
+
+import base64
+import contextlib
+import datetime
+import fcntl
+import grp
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+CONF_DIR = os.environ.get("HANGAR_CONF_DIR", "/etc/hangar")
+STATE_DIR = os.environ.get("HANGAR_BUDDY_STATE_DIR", "/var/lib/hangar/buddy")
+RUN_DIR = os.environ.get("HANGAR_BUDDY_RUN_DIR", "/run/hangar-buddy")
+RUNTIME_ROOT = os.environ.get("HANGAR_RUNTIME_ROOT", "/run")
+UNIT_DIR = os.environ.get("HANGAR_UNIT_DIR", "/etc/systemd/system")
+HELPER = os.environ.get("HANGAR_BUDDY_HELPER", "/usr/libexec/hangar/hangar-buddy")
+PORT = int(os.environ.get("HANGAR_BUDDY_PORT", "28420"))
+
+BUDDY_DIR = os.path.join(CONF_DIR, "buddy")
+REPO_DIR = os.path.join(CONF_DIR, "repos")
+JOB_DIR = os.path.join(CONF_DIR, "jobs")
+ACCOUNT = "hangar-buddy"
+DOOR, SERVER, ARRIVED = "hangar-buddy-door", "hangar-buddy-server", "hangar-buddy-arrived"
+WATCH, CODE = "hangar-buddy-watch", "hangar-buddy-code"
+MARKER = ".hangar-buddy"
+
+ID_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?")
+REPO_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+# Both end up in unit files. No line break, and nothing systemd reads as more than text.
+PLACE_RE = re.compile(r"""/[^\x00-\x1f\x7f:\\"']*""")
+ADDRESS_RE = re.compile(r"[0-9a-f:.]+")
+OBJECT_RE = re.compile(r"[0-9a-f]{64}")
+HASH_RE = re.compile(r"\{SHA\}[A-Za-z0-9+/]{27}=")
+PEM_RE = re.compile(r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n")
+
+DAY = 86400
+GIB = 1 << 30
+SMALLEST = 100 << 20
+CODE_SECONDS = 600
+ANSWER_SECONDS = 30           # for the server to answer once it is asked
+STARTING_SECONDS = 300        # and while it looks through a large place first
+REQUEST_SECONDS = 30          # for one request to another machine, all of it
+LOCK_FRESH = 35 * 60          # restic renews its lock every five minutes
+REVIEW_EVERY = 6 * 3600
+MAX_MESSAGE = 4096
+NEARLY_FULL = 0.85
+
+IS_ROOT = os.geteuid() == 0
+
+
+# ---- the decisions ---------------------------------------------------------------
+#
+# What may happen to someone's backups is decided here and nowhere else, from numbers
+# and yes or no. These read nothing and change nothing; the rest of this file finds out
+# the facts and does what they say.
+
+
+def aged(age, elapsed, alarm):
+    """How long a removal has been held after another look, in seconds.
+
+    One look adds a day at most, however far the clock has jumped, and none while an
+    alarm waits for its answer.
+    """
+    if alarm or elapsed < 0:
+        return age
+    return age + min(elapsed, DAY)
+
+
+def may_drop(age, hold_days, alarm):
+    """Whether a file that a buddy removed may go for good."""
+    return not alarm and age >= hold_days * DAY
+
+
+def room_for_new(space, held, live, spare):
+    """How many bytes the server may have in all: never more than the space leaves once
+    what is held is taken off, nor more than the disk can spare."""
+    return max(min(space - held, live + spare), 0)
+
+
+def looks_wrong(removed, left, old_removed, old_left, key_removed, lost, kept):
+    """Whether what disappeared within a day is more than a retention policy does.
+
+    A policy thins what is young, many a day if the backup runs often, and lets go of
+    old snapshots one by one. The answer is a number: 0 for no, or which reason.
+    """
+    if removed > 0 and left == 0:
+        return 1
+    if old_removed >= 3 and old_removed > old_left:
+        return 2
+    if key_removed:
+        return 3
+    if lost > 100 << 20 and lost > 4 * kept:
+        return 4
+    return 0
+
+
+def may_pair(requests, expired, accepted, same_digits):
+    """Whether a pairing may be accepted: one request, in time, and the one that was shown."""
+    return requests == 1 and not expired and not accepted and same_digits
+
+
+class Problem(Exception):
+    """Something the person at the screen can read and act on."""
+
+
+def log(level, message, **fields):
+    prio = {"info": 6, "warning": 4, "error": 3}[level]
+    sys.stderr.write("<%d>%s\n" % (prio, json.dumps(dict(fields, msg=message), sort_keys=True)))
+
+
+# ---- files --------------------------------------------------------------------
+
+
+def write_file(path, content, mode=0o600):
+    """Atomic and private from the first byte."""
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def write_json(path, value, mode=0o600):
+    write_file(path, json.dumps(value, indent=2, sort_keys=True) + "\n", mode)
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as fh:
+        value = json.load(fh)
+    if not isinstance(value, dict):
+        raise ValueError("not an object")
+    return value
+
+
+def remove(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def enabled():
+    """The switch. A settings file that cannot be read is not permission."""
+    path = os.path.join(CONF_DIR, "config.json")
+    try:
+        return read_json(path).get("buddyBackup") is True
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as e:
+        raise Problem("Hangar's settings in %s cannot be read: %s" % (path, e))
+
+
+def require_enabled():
+    if not enabled():
+        raise Problem("Buddy Backup is switched off in Hangar's settings.")
+
+
+# ---- the settings ----------------------------------------------------------------
+
+
+def check_id(value):
+    if not isinstance(value, str) or not ID_RE.fullmatch(value):
+        raise Problem("That is not a usable partner id.")
+    return value
+
+
+def partner_path(pid):
+    return os.path.join(BUDDY_DIR, check_id(pid) + ".json")
+
+
+def load_partner(pid):
+    path = partner_path(pid)
+    try:
+        p = read_json(path)
+        for key in ("name", "passwordHash"):
+            if key not in p:
+                raise ValueError("%s is missing" % key)
+        if p.get("id") != pid or not HASH_RE.fullmatch(p["passwordHash"]):
+            raise ValueError("it does not belong to this partner")
+    except (OSError, ValueError, TypeError) as e:
+        raise Problem("The settings of this buddy in %s cannot be read, so nothing is accepted "
+                      "from them. If they are kept in a locked store, unlock it. (%s)" % (path, e))
+    return dict({"paused": False}, **p)
+
+
+def store(path, value):
+    try:
+        os.makedirs(BUDDY_DIR, mode=0o700, exist_ok=True)
+        write_json(path, value)
+    except OSError as e:
+        raise Problem("The settings cannot be stored in %s. If it is a locked store, unlock it. (%s)"
+                      % (BUDDY_DIR, e))
+
+
+def save_partner(p):
+    store(partner_path(p["id"]), p)
+
+
+def ids_in(directory, prefix, suffix):
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return set()
+    found = {n[len(prefix):-len(suffix)] for n in names if n.startswith(prefix) and n.endswith(suffix)}
+    return {i for i in found if ID_RE.fullmatch(i)}
+
+
+def known_ids():
+    """Everyone there is any trace of, so that a store that is locked is never
+    mistaken for a buddy who was removed."""
+    return sorted(ids_in(BUDDY_DIR, "", ".json") | ids_in(STATE_DIR, "", ".json"))
+
+
+def host_path():
+    return os.path.join(BUDDY_DIR, "_host.json")        # no buddy's id has an underscore
+
+
+def load_host():
+    """What this machine offers to all buddies, or None before it was set up."""
+    try:
+        h = read_json(host_path())
+        for key in ("place", "addresses", "port", "caCert", "caKey", "tlsCert", "tlsKey"):
+            h[key]
+        check_numbers(h)
+        return h
+    except FileNotFoundError:
+        if known_ids():
+            raise Problem("%s is missing, so nothing is accepted. If it is kept in a locked store, "
+                          "unlock it." % host_path())
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Problem("%s cannot be read, so nothing is accepted. (%s)" % (host_path(), e))
+
+
+def need_host():
+    h = load_host()
+    if not h:
+        raise Problem("Choose the folder and the space for buddies first.")
+    return h
+
+
+def whole(value, low, high, what):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise Problem("%s must be a whole number from %d to %d." % (what, low, high))
+    return value
+
+
+def check_numbers(h):
+    whole(h["spaceBytes"], SMALLEST, 1 << 60, "The space for buddies, in bytes,")
+    whole(h["holdDays"], 1, 3650, "The number of days removed files are kept")
+    whole(h["staleDays"], 1, 3650, "The number of days without a new copy")
+    whole(h["port"], 1024, 65535, "The port")
+
+
+def check_name(value):
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(value or "")).split())
+    if not text:
+        raise Problem("Give your buddy a name.")
+    return text[:60]
+
+
+def check_address(value):
+    """One address of a private network. Never a wildcard and never a public one."""
+    try:
+        address = ipaddress.ip_address(str(value))
+    except ValueError:
+        raise Problem("Choose the address this machine listens on, for example the one of your "
+                      "Tailscale, NetBird or WireGuard network.")
+    if not ADDRESS_RE.fullmatch(str(address)) or address.is_unspecified or address.is_multicast or \
+            address.is_link_local:
+        raise Problem("Buddy Backup listens on one address only. Choose one of this machine.")
+    if address.is_global:
+        raise Problem("%s is a public address. Buddy Backup only listens on a private network: "
+                      "a VPN such as Tailscale, NetBird or WireGuard, or your own LAN." % address)
+    return str(address)
+
+
+def host(address):
+    return "[%s]" % address if ":" in address else address
+
+
+# ---- what is known about the stored data -----------------------------------------
+
+
+def state_path(pid):
+    return os.path.join(STATE_DIR, check_id(pid) + ".json")
+
+
+def read_state(pid):
+    try:
+        return read_json(state_path(pid))
+    except (OSError, ValueError):
+        return {}
+
+
+@contextlib.contextmanager
+def state(pid):
+    """Read, change and write the state of one partner, one process at a time.
+
+    Never call systemctl in here: a unit that starts or stops runs this helper
+    again, and that one would wait for this lock.
+    """
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "." + check_id(pid) + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = read_state(pid)
+        yield st
+        write_json(state_path(pid), st)
+
+
+# ---- the stored data ---------------------------------------------------------------
+#
+#   PLACE/hangar-buddy/          root, 0700
+#     .hangar-buddy              missing means the disk is not there
+#     serve/ID/repo/             a repository, as rest-server and restic know it
+#     serve/ID/info/config       what the buddy may know: size, free space, last copy
+#     serve/ID/info/keys/        messages of the buddy
+#     serve/pair/                the same for a pairing, while there is a code
+#     held/ID/                   a hard link to every file of repo/
+#     ended/                     copies kept after an unpairing
+#
+# Root walks through folders that the server may write to, so every step goes through
+# a folder that is already open and follows no link.
+
+KINDS = ["index", "keys", "snapshots"]
+BUCKETS = KINDS + ["data/%02x" % n for n in range(256)]
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+@contextlib.contextmanager
+def folder(*parts, start=None):
+    fd = start
+    try:
+        for part in parts:
+            for name in ([part] if fd is None else part.split("/")):
+                nxt = os.open(name, DIR_FLAGS, dir_fd=fd)
+                if fd is not None and fd != start:
+                    os.close(fd)
+                fd = nxt
+        yield fd
+    finally:
+        if fd is not None and fd != start:
+            os.close(fd)
+
+
+def home_of(h):
+    return os.path.join(h["place"], "hangar-buddy")
+
+
+@contextlib.contextmanager
+def home(h):
+    """The open folder of all copies, after a look at whose it is."""
+    try:
+        cm = folder(home_of(h))
+        fd = cm.__enter__()
+    except OSError as e:
+        raise Problem("The place for the copies, %s, is not there. Is its disk connected? (%s)"
+                      % (home_of(h), e.strerror))
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise Problem("%s does not belong to root and is not used." % home_of(h))
+        if not exists(MARKER, fd):
+            raise Problem("%s is not the place of the copies. Is its disk connected?" % home_of(h))
+        yield fd
+    finally:
+        cm.__exit__(None, None, None)
+
+
+def account():
+    """(uid, gid) that serves the copies, or None. As an ordinary user, ourselves."""
+    if not IS_ROOT:
+        return os.geteuid(), os.getegid()
+    try:
+        entry = pwd.getpwnam(ACCOUNT)
+        return entry.pw_uid, entry.pw_gid
+    except KeyError:
+        return None
+
+
+def account_mark():
+    return os.path.join(STATE_DIR, "account-is-ours")
+
+
+def ensure_account():
+    """A host that declares its accounts itself can have this one ready."""
+    if not account():
+        shell = next((s for s in ("/usr/sbin/nologin", "/sbin/nologin") if os.path.exists(s)), "/bin/false")
+        group = ["--user-group"] if ACCOUNT not in {g.gr_name for g in grp.getgrall()} else ["--gid", ACCOUNT]
+        run(["useradd", "--system", "--no-create-home", "--home-dir", "/", "--shell", shell] + group + [ACCOUNT],
+            "The account %s could not be created" % ACCOUNT)
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        write_file(account_mark(), "")
+    return account()
+
+
+def drop_account():
+    if IS_ROOT and account() and os.path.exists(account_mark()):
+        run(["userdel", ACCOUNT], "The account %s could not be removed" % ACCOUNT)
+        remove(account_mark())
+
+
+def make_place(h):
+    base = home_of(h)
+    if os.path.lexists(base):
+        with home(h):
+            return
+    os.mkdir(base, 0o700)
+    for sub in ("serve", "held", "ended"):
+        os.mkdir(os.path.join(base, sub), 0o700)
+    # The server has to get in here before there is any buddy, for the first code.
+    os.chmod(os.path.join(base, "serve"), 0o755)
+    write_file(os.path.join(base, MARKER), "1\n")
+
+
+def make_section(h, pid):
+    """The folders of one buddy. What is there already stays: pairing again keeps it."""
+    base = home_of(h)
+    serve, held = os.path.join(base, "serve", pid), os.path.join(base, "held", pid)
+    for path in [serve, serve + "/repo", serve + "/repo/data", serve + "/repo/locks", serve + "/info",
+                 serve + "/info/keys", held, held + "/data"] + \
+            [serve + "/repo/" + b for b in BUCKETS] + [held + "/" + b for b in BUCKETS]:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o700)
+
+
+def own_section(h, pid, ids):
+    """Give the server exactly the folders it needs, or with None take all of them.
+
+    It may add to and remove from the folders of objects. It does not own the
+    repository folder once there is a config, so nobody can remove that file. Stored
+    files belong to root and are only readable for the server: taken over, it still
+    could not change a file that is also held.
+    """
+    uid, gid = ids or (0, 0)
+    with home(h) as fd, folder("serve", start=fd) as top:
+        os.fchmod(top, 0o755)
+        with folder(pid, start=top) as section:
+            os.fchmod(section, 0o755)
+            for sub in ("repo", "info"):
+                with folder(sub, start=section) as part:
+                    has_config = exists("config", part)
+                    for path, _dirs, files, dirfd in os.fwalk(".", dir_fd=part):
+                        root_only = path == "./data" or (path == "." and (has_config or sub == "info"))
+                        owner = 0 if root_only or ids is None else uid
+                        set_owner(dirfd, owner if IS_ROOT else uid, gid, 0o755)
+                        for name in files:
+                            with contextlib.suppress(OSError):
+                                own_file(name, dirfd, gid)
+
+
+def set_owner(fd, uid, gid, mode):
+    if IS_ROOT:
+        os.fchown(fd, uid, gid)
+    os.fchmod(fd, mode)
+
+
+def own_file(name, dirfd, gid):
+    """Take a plain file for root; the account may read it. Returns its identity."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a plain file")
+        set_owner(fd, 0, gid, 0o640)
+        return info.st_ino
+    finally:
+        os.close(fd)
+
+
+def exists(name, dirfd):
+    try:
+        os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def names_in(fd):
+    return {n for n in os.listdir(fd) if OBJECT_RE.fullmatch(n)}
+
+
+def sizes_in(fd):
+    out = {}
+    with os.scandir(fd) as entries:
+        for e in entries:
+            if OBJECT_RE.fullmatch(e.name) and e.is_file(follow_symlinks=False):
+                out[e.name] = e.stat(follow_symlinks=False)
+    return out
+
+
+def link_missing(src, dst, gid, names):
+    """Hard links in dst for the named files of src, never for anything else.
+    Returns how many are new."""
+    count = 0
+    for name in names:
+        try:
+            inode = own_file(name, src, gid)
+            os.link(name, name, src_dir_fd=src, dst_dir_fd=dst, follow_symlinks=False)
+            if os.stat(name, dir_fd=dst, follow_symlinks=False).st_ino != inode:
+                os.unlink(name, dir_fd=dst)
+                raise Problem("A stored file changed while it was put aside.")
+        except (FileNotFoundError, FileExistsError):
+            continue        # removed or put aside in the meantime
+        count += 1
+    return count
+
+
+def put_aside(p, fd):
+    """Every stored file has a second name in held/ when this returns, with the number
+    of those that did not have one before."""
+    count = 0
+    gid = (account() or (0, 0))[1]
+    with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as held:
+        for bucket in BUCKETS:
+            with folder(bucket, start=repo) as src, folder(bucket, start=held) as dst:
+                count += link_missing(src, dst, gid, names_in(src) - names_in(dst))
+        if exists("config", repo) and not exists("config", held):
+            own_file("config", repo, gid)
+            os.link("config", "config", src_dir_fd=repo, dst_dir_fd=held, follow_symlinks=False)
+            set_owner(repo, 0 if IS_ROOT else os.geteuid(), gid, 0o755)
+    return count
+
+
+def unusual(gone, live, received, now):
+    """Why what disappeared within a day needs a look, or None."""
+    def snapshots(files, old):
+        return sum(1 for r in files if r.startswith("snapshots/") and
+                   (not old or now - received.get(r, now) > 2 * DAY))
+
+    def data(files):
+        return sum(size for r, size in files.items() if r.startswith("data/"))
+
+    removed, left = snapshots(gone, True), snapshots(live, True)
+    return [None, "no snapshot is left",
+            "%d of %d older snapshots were removed within a day" % (removed, removed + left),
+            "a key of the repository was removed",
+            "most of the stored data was removed within a day"][
+        looks_wrong(snapshots(gone, False), snapshots(live, False), removed, left,
+                    any(r.startswith("keys/") for r in gone), data(gone), data(live))]
+
+
+def review(h, p, now=None):
+    """Put new files aside, let old removals go, and measure. Returns the state.
+
+    The age of a removal is the time this machine has seen it, added up in steps of
+    at most a day. A clock that jumps ahead by a year ends no hold period, and
+    neither does a file date or anything the buddy says.
+    """
+    now = time.time() if now is None else now
+    with state(p["id"]) as st, home(h) as fd:
+        put_aside(p, fd)
+        live, held, received = {}, {}, {}
+        with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as aside:
+            for bucket in BUCKETS:
+                with folder(bucket, start=repo) as src, folder(bucket, start=aside) as dst:
+                    here = sizes_in(src)
+                    live.update({bucket + "/" + n: s.st_size for n, s in here.items()})
+                    there = sizes_in(dst)
+                    held.update({bucket + "/" + n: s.st_size for n, s in there.items()})
+                    if bucket == "snapshots":
+                        received = {"snapshots/" + n: s.st_mtime for n, s in there.items()}
+                    drop_leftovers(src, now)
+
+            old = st.get("gone") or {}
+            elapsed = int(now - st.get("reviewed", now))
+            gone = {r: s for r, s in held.items() if r not in live}
+            # A whole day and not only what is new since the last look: one snapshot
+            # every few minutes would never be more than one at a time.
+            seen = set(st.get("seen") or []) & set(gone)
+            recent = {r: s for r, s in gone.items() if old.get(r, 0) < DAY and r not in seen}
+            if recent and not st.get("unusual"):
+                reason = unusual(recent, live, received, now)
+                if reason:
+                    st["unusual"] = {"at": now, "reason": reason}
+                    log("warning", "unusual removal by a buddy; nothing more is dropped until "
+                        "someone has looked at it", partner=p["id"], reason=reason)
+            alarm = bool(st.get("unusual"))
+            ages = {r: aged(int(old[r]), elapsed, alarm) if r in old else 0 for r in gone}
+            for rel in [r for r, age in ages.items() if may_drop(age, h["holdDays"], alarm)]:
+                bucket, name = rel.rsplit("/", 1)
+                with folder(bucket, start=aside) as dst:
+                    os.unlink(name, dir_fd=dst)
+                del ages[rel], gone[rel]
+            st["seen"] = sorted(seen & set(gone))
+
+        st.update(reviewed=now, gone=ages, live=sum(live.values()), held=sum(gone.values()),
+                  heldFiles=len(gone), snapshots=sum(1 for r in live if r.startswith("snapshots/")))
+        if received:
+            st["lastReceived"] = min(max(received.values()), now)
+        messages(p, fd, st)
+        return dict(st)
+
+
+def drop_leftovers(fd, now):
+    """Uploads that broke off. rest-server before 0.15 leaves them behind."""
+    for name in os.listdir(fd):
+        if ".rest-server-temp" in name:
+            with contextlib.suppress(OSError):
+                if os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime < now - DAY:
+                    os.unlink(name, dir_fd=fd)
+
+
+def messages(p, fd, st):
+    """A buddy can say that the pairing has ended. That is shown, never acted on."""
+    with folder("serve", p["id"], "info", "keys", start=fd) as box:
+        for message in read_messages(box).values():
+            if message.get("ended") is True and not st.get("ended"):
+                st["ended"] = time.time()
+                log("warning", "the buddy has ended the pairing", partner=p["id"])
+
+
+def read_messages(fd):
+    """The JSON objects someone uploaded, by name. Bounded in size and number."""
+    out = {}
+    for name in sorted(names_in(fd))[:8]:
+        try:
+            mfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(mfd, "rb") as fh:
+                raw = fh.read(MAX_MESSAGE + 1)
+            value = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_MESSAGE else None
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(value, dict) and hashlib.sha256(raw).hexdigest() == name:
+            out[name] = value
+    return out
+
+
+def used(st):
+    return st.get("live", 0) + st.get("held", 0)
+
+
+def used_by_all():
+    return sum(used(read_state(pid)) for pid in known_ids())
+
+
+def write_plain(dirfd, name, value):
+    """A file for others to read, in a folder of root."""
+    tmp = os.open(name + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644, dir_fd=dirfd)
+    with os.fdopen(tmp, "w") as fh:
+        os.fchmod(fh.fileno(), 0o644)
+        json.dump(value, fh)
+    os.rename(name + ".new", name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+
+
+def tell(h, p):
+    """What the buddy sees on their own screen, served as a file like any other."""
+    st = read_state(p["id"])
+    with home(h) as fd, folder("serve", p["id"], "info", start=fd) as top:
+        write_plain(top, "config", {
+            "v": 2, "used": used(st), "free": max(h["spaceBytes"] - used_by_all(), 0),
+            "holdDays": h["holdDays"], "lastReceived": st.get("lastReceived")})
+
+
+def size_limit(h):
+    """The number for rest-server --max-size.
+
+    It compares that with everything below its folder, so what is only held has to
+    come off first, and the folders themselves on top. The last of the disk is never
+    given away, whatever the space for buddies is.
+    """
+    states = [read_state(pid) for pid in known_ids()]
+    live, held = sum(s.get("live", 0) for s in states), sum(s.get("held", 0) for s in states)
+    disk = os.statvfs(home_of(h))
+    spare = max(disk.f_bavail * disk.f_frsize - max(GIB, disk.f_blocks * disk.f_frsize // 50), 0)
+    room = room_for_new(h["spaceBytes"], held, live, spare)
+    folders = 0
+    serve = os.path.join(home_of(h), "serve")
+    objects = {os.path.join(serve, pid, "repo", b) for pid in known_ids() for b in BUCKETS}
+    for path, _dirs, files, dirfd in os.fwalk(serve):
+        folders += os.fstat(dirfd).st_size
+        if path not in objects:
+            for name in files:
+                with contextlib.suppress(OSError):
+                    folders += os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_size
+    # 0 would mean no limit at all.
+    return room + folders + 1
+
+
+def look_through(h, partners, now=None):
+    """Review everyone; return those whose files are safe, and who may come in."""
+    good, trouble = [], []
+    for p in partners:
+        try:
+            st = review(h, p, now)
+            limit = p.get("limitBytes")
+            if limit and used(st) > limit:
+                raise Problem("More than the limit for this buddy is stored.")
+            good.append(p)
+        except (Problem, OSError) as e:
+            trouble.append((p["id"], str(e)))
+            log("warning", "this buddy is not let in", partner=p["id"], reason=str(e))
+    for p in good:
+        with contextlib.suppress(Problem, OSError):
+            tell(h, p)
+    return good, trouble
+
+
+def put_back(h, p):
+    """Undo every removal of the hold period."""
+    with state(p["id"]) as st, home(h) as fd:
+        gid, count = (account() or (0, 0))[1], 0
+        with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as held:
+            for bucket in BUCKETS:
+                with folder(bucket, start=repo) as dst, folder(bucket, start=held) as src:
+                    count += link_missing(src, dst, gid, names_in(src) - names_in(dst))
+            if exists("config", held) and not exists("config", repo):
+                os.link("config", "config", src_dir_fd=held, dst_dir_fd=repo, follow_symlinks=False)
+        st["gone"] = {}
+        st.pop("unusual", None)
+    return count
+
+
+# ---- systemd -------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def within(seconds):
+    """End what is inside with a TimeoutError, however it spends the time.
+
+    The timeout of a socket is for one read, so an answer that comes byte by byte
+    would never meet it. Not to be nested.
+    """
+    def ring(_signum, _frame):
+        raise TimeoutError("no answer within %g seconds" % seconds)
+
+    before = signal.signal(signal.SIGALRM, ring)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def run(argv, problem=None, seconds=60):
+    try:
+        res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             universal_newlines=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        res = subprocess.CompletedProcess(argv, 124, "", "no answer within %d seconds" % seconds)
+    except OSError as e:
+        res = subprocess.CompletedProcess(argv, 127, "", str(e))
+    if res.returncode != 0 and problem:
+        raise Problem("%s: %s" % (problem, res.stderr.strip() or "exit %d" % res.returncode))
+    return res
+
+
+def systemctl(*args, problem=None):
+    # systemd has a limit of its own for every unit that starts or stops.
+    return run(["systemctl"] + list(args), problem, None)
+
+
+def active(unit):
+    return systemctl("is-active", "--quiet", unit).returncode == 0
+
+
+def starting(unit):
+    return systemctl("is-active", unit).stdout.strip() == "activating"
+
+
+def server_dir():
+    return os.path.join(RUNTIME_ROOT, SERVER)
+
+
+def door_dir():
+    return os.path.join(RUNTIME_ROOT, DOOR)
+
+
+def back_socket():
+    return os.path.join(door_dir(), "server.sock")
+
+
+def proxy():
+    for path in ("/usr/lib/systemd/systemd-socket-proxyd", "/lib/systemd/systemd-socket-proxyd"):
+        if os.path.exists(path):
+            return path
+    return "systemd-socket-proxyd"
+
+
+SANDBOX = """\
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+InaccessiblePaths=-%(conf)s -%(state)s
+""" % {"conf": CONF_DIR, "state": STATE_DIR}
+
+HEADER = "# Generated by hangar (Buddy Backup). Do not edit: it is rewritten and removed by hangar-buddy.\n"
+
+
+def escaped(path):
+    return path.replace("%", "%%").replace(" ", "\\x20")
+
+
+def render(h, partners):
+    """All units, by name. What listens on the network is the first, and only that."""
+    values = {"account": ACCOUNT, "door": DOOR, "server": SERVER, "helper": HELPER, "proxy": proxy(),
+              "sock": back_socket(), "doordir": door_dir(), "root": RUNTIME_ROOT,
+              "serve": escaped(os.path.join(home_of(h), "serve")),
+              "listen": "".join("ListenStream=%s:%d\n" % (host(a), h["port"]) for a in h["addresses"]),
+              "paths": "".join("PathChanged=%s\n" % os.path.join(home_of(h), "serve", p["id"], "repo/snapshots")
+                               .replace("%", "%%") for p in partners)}
+    units = {
+        DOOR + ".socket": """\
+[Unit]
+Description=Buddy Backup: the one port for all buddies
+
+[Socket]
+%(listen)s# The address of a VPN can appear after this unit is started.
+FreeBind=yes
+# Whoever connects and says nothing takes nobody's place.
+DeferAcceptSec=15
+
+[Install]
+WantedBy=sockets.target
+""", DOOR + ".service": """\
+[Unit]
+Description=Buddy Backup: hands connections to the server
+Requires=%(server)s.socket
+After=%(server)s.socket
+
+[Service]
+User=%(account)s
+Group=%(account)s
+ExecStart=%(proxy)s --connections-max=1024 %(sock)s
+# It gets its connections from its socket unit and cannot open one to anywhere. Its
+# /run is empty but for the server: many daemons listen there, and some, NetBird for
+# one, take orders from anyone who can reach their socket.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/run:ro /var /tmp:ro
+BindPaths=%(doordir)s
+MemoryMax=256M
+LimitNOFILE=16384
+""" + SANDBOX.replace("%", "%%"), SERVER + ".socket": """\
+[Unit]
+Description=Buddy Backup: the server, behind the door
+
+[Socket]
+ListenStream=%(sock)s
+SocketUser=root
+SocketGroup=%(account)s
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+""", SERVER + ".service": """\
+[Unit]
+Description=Buddy Backup: keeps the copies of all buddies
+Requires=%(server)s.socket
+After=%(server)s.socket
+
+[Service]
+User=%(account)s
+Group=%(account)s
+RuntimeDirectory=%(server)s
+RuntimeDirectoryMode=0750
+# As root and outside the sandbox: puts every file aside. If it fails, nobody gets in.
+ExecStartPre=+%(helper)s prepare
+ExecStart=%(helper)s serve
+BindPaths=%(serve)s:%(root)s/%(server)s/serve
+ReadWritePaths=%(root)s/%(server)s/serve
+# A large place on a slow disk takes a while to look through.
+TimeoutStartSec=30min
+PrivateNetwork=yes
+RestrictAddressFamilies=none
+LimitNOFILE=4096
+""" + SANDBOX.replace("%", "%%"), ARRIVED + ".service": """\
+[Unit]
+Description=Buddy Backup: put aside what has arrived
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# Several changes in a row are one visit.
+ExecStartPre=/bin/sleep 2
+ExecStart=%(helper)s arrived
+Nice=10
+IOSchedulingClass=idle
+""", WATCH + ".service": """\
+[Unit]
+Description=Buddy Backup: look after the copies
+
+[Service]
+Type=oneshot
+ExecStart=%(helper)s watch
+Nice=10
+IOSchedulingClass=idle
+""", WATCH + ".timer": """\
+[Unit]
+Description=Buddy Backup: look after the copies
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
+""", CODE + ".service": """\
+[Unit]
+Description=Buddy Backup: end a pairing code
+
+[Service]
+Type=oneshot
+ExecStart=%(helper)s end-code
+""", CODE + ".timer": """\
+[Unit]
+Description=Buddy Backup: end a pairing code
+
+[Timer]
+OnActiveSec=10min
+AccuracySec=1s
+"""}
+    if partners:
+        units[ARRIVED + ".path"] = """\
+[Unit]
+Description=Buddy Backup: wait for snapshots
+
+[Path]
+%(paths)s
+[Install]
+WantedBy=paths.target
+"""
+    return {name: HEADER + text % values for name, text in units.items()}
+
+
+ALL_UNITS = [DOOR + ".socket", DOOR + ".service", SERVER + ".socket", SERVER + ".service", ARRIVED + ".path",
+             ARRIVED + ".service", CODE + ".timer", CODE + ".service", WATCH + ".timer", WATCH + ".service"]
+
+
+def write_units(units):
+    """Write what changed; return the names that did."""
+    changed = []
+    for name, text in units.items():
+        path = os.path.join(UNIT_DIR, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                same = fh.read() == text
+        except OSError:
+            same = False
+        if not same:
+            write_file(path, text, 0o644)
+            changed.append(name)
+    return changed
+
+
+def close_door():
+    """Stop listening, from the outside in."""
+    systemctl("stop", *ALL_UNITS[:6])
+
+
+def remove_units():
+    if not any(os.path.exists(os.path.join(UNIT_DIR, n)) for n in ALL_UNITS):
+        return
+    systemctl("stop", *ALL_UNITS[:9])       # the last can be the one that runs this
+    systemctl("disable", *[n for n in ALL_UNITS if not n.endswith(".service")])
+    for name in ALL_UNITS:
+        remove(os.path.join(UNIT_DIR, name))
+    systemctl("daemon-reload")
+    systemctl("reset-failed", *ALL_UNITS)
+    shutil.rmtree(door_dir(), ignore_errors=True)
+
+
+# ---- on, off and the state in between ------------------------------------------------------
+
+
+def apply():
+    """Make the machine match the settings. Safe to run at any time. Returns the trouble."""
+    if not enabled():
+        switch_off()
+        return []
+    sending(True)
+    try:
+        h = load_host()
+        partners, trouble = good_partners()
+        wanted = [p for p in partners if not p["paused"]]
+        if not h or not (wanted or trouble or open_invite()):
+            remove_units()
+            return []
+        if not wanted and not open_invite():
+            # Everyone is paused or cannot be read: shut, and nothing is taken away.
+            close_door()
+            return trouble
+        with home(h):
+            pass            # and never make a new one: the disk may not be connected
+        ids = ensure_account()
+        for p in wanted:
+            # Once, and not on every run: it looks at each stored file.
+            if read_state(p["id"]).get("owner") != ids[0]:
+                make_section(h, p["id"])
+                own_section(h, p["id"], ids)
+                with state(p["id"]) as st:
+                    st["owner"] = ids[0]
+        os.makedirs(door_dir(), exist_ok=True)
+        os.chmod(door_dir(), 0o755)
+        units = render(h, wanted)
+        changed = write_units(units)
+        if ARRIVED + ".path" not in units and os.path.exists(os.path.join(UNIT_DIR, ARRIVED + ".path")):
+            systemctl("disable", "--now", ARRIVED + ".path")
+            remove(os.path.join(UNIT_DIR, ARRIVED + ".path"))
+        if changed:
+            systemctl("daemon-reload")
+            # The service with its socket: it still holds the old one, and the port with it.
+            pairs = {n.rsplit(".", 1)[0] for n in changed}
+            systemctl("stop", *[n for n in ALL_UNITS[:5] if n.rsplit(".", 1)[0] in pairs])
+            systemctl("enable", *[n for n in changed if n.endswith((".socket", ".path"))], WATCH + ".timer")
+        # The path first: nothing is accepted that is not watched.
+        for name in ([ARRIVED + ".path"] if wanted else []) + [SERVER + ".socket", DOOR + ".socket", WATCH + ".timer"]:
+            if not active(name):
+                systemctl("reset-failed", name, name.rsplit(".", 1)[0] + ".service")
+                systemctl("start", name, problem="This machine cannot listen on port %d of %s. Is it in use?"
+                          % (h["port"], ", ".join(h["addresses"])) if name == DOOR + ".socket" else "Systemd refused")
+        refresh_passwords(h, wanted)
+        return trouble
+    except (Problem, OSError) as e:
+        close_door()
+        log("warning", str(e))
+        return [("", str(e))]
+
+
+def good_partners():
+    good, trouble = [], []
+    for pid in known_ids():
+        try:
+            good.append(load_partner(pid))
+        except Problem as e:
+            trouble.append((pid, str(e)))
+    return good, trouble
+
+
+def switch_off():
+    """No listener, unit, account or timer is left. The stored data stays, for root only."""
+    sending(False)
+    end_invite()
+    remove_units()
+    sealed = True
+    for pid in known_ids():
+        try:
+            own_section(need_host(), pid, None)
+            with state(pid) as st:
+                st["owner"] = None
+        except (Problem, OSError) as e:
+            # The account stays then: its number must not go to someone else while
+            # folders still belong to it.
+            sealed = False
+            log("warning", "the stored data of a buddy could not be closed off", partner=pid, error=str(e))
+    if sealed:
+        drop_account()
+
+
+def buddy_repos():
+    out = {}
+    for name in sorted(os.listdir(REPO_DIR)) if os.path.isdir(REPO_DIR) else []:
+        if name.endswith(".json") and REPO_ID_RE.fullmatch(name[:-5]):
+            with contextlib.suppress(OSError, ValueError):
+                repo = read_json(os.path.join(REPO_DIR, name))
+                if repo.get("buddy"):
+                    out[name[:-5]] = repo
+    return out
+
+
+def jobs_for(repos):
+    out = {}
+    for name in sorted(os.listdir(JOB_DIR)) if os.path.isdir(JOB_DIR) else []:
+        if name.endswith(".json") and REPO_ID_RE.fullmatch(name[:-5]):
+            with contextlib.suppress(OSError, ValueError):
+                job = read_json(os.path.join(JOB_DIR, name))
+                if job.get("repo") in repos:
+                    out[name[:-5]] = job
+    return out
+
+
+def sending(on):
+    """Pause the timers of the jobs that go to a buddy, and start the same ones again."""
+    path = os.path.join(STATE_DIR, "paused-jobs")
+    if on:
+        if not os.path.exists(path):
+            return
+        with open(path, encoding="utf-8") as fh:
+            paused = set(fh.read().split())
+        for jid, job in jobs_for(buddy_repos()).items():
+            if jid in paused and job.get("enabled") is not False:
+                systemctl("enable", "--now", "hangar-backup@%s.timer" % jid)
+        remove(path)
+        return
+    jobs = [j for j in jobs_for(buddy_repos())
+            if systemctl("is-enabled", "--quiet", "hangar-backup@%s.timer" % j).returncode == 0]
+    for jid in jobs_for(buddy_repos()):
+        systemctl("stop", "hangar-backup@%s.service" % jid)
+    if jobs:
+        for jid in jobs:
+            systemctl("disable", "--now", "hangar-backup@%s.timer" % jid)
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        write_file(path, "\n".join(jobs) + "\n")
+
+
+# ---- certificates ---------------------------------------------------------------------------
+#
+# Buddies trust one authority for this machine, and nothing else. The addresses can
+# then change without pairing again.
+
+
+def openssl(*args):
+    return run(["openssl"] + list(args), "OpenSSL could not create a certificate")
+
+
+def make_authority():
+    """(certificate, key) of a new authority, as PEM."""
+    return certify(None, None)
+
+
+def certify(issuer, addresses):
+    """A key and its certificate: for addresses when there is an issuer, else for itself."""
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=RUN_DIR) as d:
+        at = lambda name: os.path.join(d, name)     # noqa: E731
+        extensions = ("basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n"
+                      "subjectKeyIdentifier=hash\n"
+                      if issuer is None else
+                      "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                      "extendedKeyUsage=serverAuth\nsubjectAltName=%s\n"
+                      "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+                      % ",".join("IP:" + a for a in addresses))
+        write_file(at("cnf"), "[req]\ndistinguished_name=dn\n[dn]\n[ca]\ndefault_ca=c\n[c]\n"
+                   "database=%s\nnew_certs_dir=%s\nrand_serial=yes\ndefault_md=sha256\npolicy=p\n"
+                   "x509_extensions=ext\n[p]\ncommonName=supplied\n[ext]\n%s" % (at("db"), d, extensions))
+        write_file(at("db"), "")
+        openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", at("key"))
+        openssl("req", "-new", "-config", at("cnf"), "-key", at("key"), "-out", at("csr"),
+                "-subj", "/CN=Hangar Buddy Backup" + ("" if issuer else " authority"))
+        signer = ["-selfsign", "-keyfile", at("key")]
+        if issuer:
+            write_file(at("ca"), issuer[0])
+            write_file(at("cakey"), issuer[1])
+            signer = ["-cert", at("ca"), "-keyfile", at("cakey")]
+        # From yesterday on: the clocks of two machines are never quite the same.
+        start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+        openssl("ca", "-batch", "-notext", "-config", at("cnf"), *signer, "-in", at("csr"), "-out", at("crt"),
+                "-startdate", start.strftime("%Y%m%d%H%M%SZ"), "-days", "10950")
+        with open(at("crt"), encoding="ascii") as crt, open(at("key"), encoding="ascii") as key:
+            return crt.read(), key.read()
+
+
+def cert_digest(pem):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).digest()
+
+
+def password_hash(password):
+    """The form rest-server reads. SHA-1 without a salt is only sound because the
+    password is never chosen by anyone: it is always 256 random bits."""
+    return "{SHA}" + base64.b64encode(hashlib.sha1(password.encode("ascii")).digest()).decode("ascii")
+
+
+# ---- the server ------------------------------------------------------------------------
+
+
+def give(path, content):
+    """A file for the server: it may read, and not change it."""
+    write_file(path, content, 0o640)
+    if IS_ROOT:
+        os.chown(path, 0, account()[1])
+
+
+def passwords(partners):
+    lines = ["%s:%s" % (p["id"], p["passwordHash"]) for p in partners if not p["paused"]]
+    code = open_invite()
+    if code:
+        lines.append("pair:" + password_hash(code["secret"]))
+    return "\n".join(lines) + "\n" if lines else "# nobody\n"
+
+
+def refresh_passwords(h, partners):
+    """Who may come in, for a server that is running. One that starts reads it anyway."""
+    path = os.path.join(server_dir(), "htpasswd")
+    if not active(SERVER + ".service") or not os.path.exists(path):
+        return
+    blocked = set(read_blocked())
+    text = passwords([p for p in partners if p["id"] not in blocked])
+    with open(path, encoding="ascii") as fh:
+        if fh.read() == text:
+            return
+    give(path, text)
+    systemctl("kill", "--signal=HUP", SERVER + ".service")
+    time.sleep(0.2)
+
+
+def read_blocked():
+    try:
+        return read_json(os.path.join(server_dir(), "server.json")).get("blocked", [])
+    except (OSError, ValueError):
+        return []
+
+
+def prepare():
+    """ExecStartPre, as root. Whatever goes wrong here keeps the door shut."""
+    require_enabled()
+    h = need_host()
+    if not account():
+        raise Problem("The account %s is missing." % ACCOUNT)
+    with home(h):
+        pass
+    partners, trouble = good_partners()
+    good, more = look_through(h, [p for p in partners if not p["paused"]])
+    directory = os.path.realpath(server_dir())
+    give(os.path.join(directory, "htpasswd"), passwords(good))
+    give(os.path.join(directory, "cert.pem"), h["tlsCert"])
+    give(os.path.join(directory, "key.pem"), h["tlsKey"])
+    give(os.path.join(directory, "server.json"),
+         json.dumps({"limit": size_limit(h), "blocked": [pid for pid, _ in trouble + more]}))
+
+
+def find_server():
+    # Debian and what follows it call the program restic-rest-server.
+    path = os.environ.get("PATH", "") + ":/usr/local/bin:/usr/bin:/bin"
+    for name in ("rest-server", "restic-rest-server"):
+        found = shutil.which(name, path=path)
+        if found:
+            return found
+    return None
+
+
+def serve():
+    """ExecStart, as the account of the server: become rest-server."""
+    server = find_server()
+    if not server:
+        raise Problem("restic's rest-server is not installed.")
+    if not os.environ.get("LISTEN_FDS"):
+        # Without its socket rest-server would try to open a port of its own.
+        raise Problem("This has to be started by its socket unit.")
+    at = lambda name: os.path.join(server_dir(), name)      # noqa: E731
+    os.execv(server, [server, "--path", at("serve"), "--private-repos", "--htpasswd-file", at("htpasswd"),
+                      "--tls", "--tls-cert", at("cert.pem"), "--tls-key", at("key.pem"),
+                      "--max-size", str(read_json(at("server.json"))["limit"])])
+
+
+def busy(h):
+    """Whether a restic is at work in any section. It holds a lock then."""
+    now = time.time()
+    with home(h) as fd:
+        for pid in known_ids():
+            with contextlib.suppress(OSError), folder("serve", pid, "repo", "locks", start=fd) as locks:
+                if any(s.st_mtime > now - LOCK_FRESH for s in sizes_in(locks).values()):
+                    return True
+    return False
+
+
+def after_review(h, trouble):
+    """Let the running server know what the review has found."""
+    if not active(SERVER + ".service"):
+        return
+    try:
+        running = read_json(os.path.join(server_dir(), "server.json"))
+    except (OSError, ValueError):
+        return
+    if sorted(running["blocked"]) != sorted(pid for pid, _ in trouble):
+        systemctl("restart", "--no-block", SERVER + ".service")
+        return
+    # The server counts what is removed as free, and here it is held. Not in the middle
+    # of someone's work, unless the space is used up.
+    drift = abs(size_limit(h) - running["limit"])
+    if drift > max(h["spaceBytes"] // 100, SMALLEST) and (not busy(h) or used_by_all() > h["spaceBytes"]):
+        systemctl("restart", "--no-block", SERVER + ".service")
+
+
+# ---- looking after it -------------------------------------------------------------------------
+
+
+def arrived():
+    if enabled():
+        h = need_host()
+        partners, trouble = good_partners()
+        _good, more = look_through(h, [p for p in partners if not p["paused"]])
+        after_review(h, trouble + more)
+
+
+def host_alerts(h):
+    share = used_by_all() / h["spaceBytes"]
+    if share >= 0.98:
+        return [{"code": "full", "level": "danger", "text": "The space for buddies is used up, so new backups "
+                 "are refused."}]
+    if share >= NEARLY_FULL:
+        return [{"code": "nearly-full", "level": "warning",
+                 "text": "%d%% of the space for buddies is used." % int(share * 100)}]
+    return []
+
+
+def alerts_for(h, p, st, now):
+    out = []
+
+    def add(code, level, text):
+        out.append({"code": code, "level": level, "text": text})
+
+    if p["paused"]:
+        add("paused", "info", "Paused: nothing is accepted.")
+        return out
+    if st.get("unusual"):
+        add("unusual", "danger", "Unusual removal: %s. Ask your buddy whether that was them. Until you "
+            "answer here, no removed file is dropped for good." % st["unusual"]["reason"])
+    if st.get("ended"):
+        add("ended", "warning", "Your buddy has ended the pairing. The stored data is still here.")
+    elif now - (st.get("lastReceived") or p.get("created") or now) > h["staleDays"] * DAY:
+        add("stale", "warning", "No new copy for more than %d days." % h["staleDays"])
+    if p.get("limitBytes") and used(st) > p["limitBytes"]:
+        add("over", "danger", "Over the limit for this buddy, so they are not let in. Raise the limit to let them "
+            "back up, restore or clean up.")
+    elif p["id"] in read_blocked():
+        add("blocked", "danger", "Files cannot be put aside, so this buddy is not let in. The journal has the reason.")
+    return out
+
+
+def watch():
+    """The timer. Everything here can wait ten minutes, and nothing needs a buddy."""
+    if not enabled():
+        switch_off()
+        return
+    apply()
+    h = load_host()
+    if not h:
+        return
+    now = time.time()
+    partners, trouble = good_partners()
+    partners = [p for p in partners if not p["paused"]]
+    due = []
+    for p in partners:
+        try:
+            with home(h) as fd:
+                new = put_aside(p, fd)
+            if new or not 0 <= now - read_state(p["id"]).get("reviewed", 0) < REVIEW_EVERY or busy(h):
+                due.append(p)
+        except (Problem, OSError):
+            due.append(p)           # and the review says why
+    _good, more = look_through(h, due, now)
+    after_review(h, trouble + more)
+    for p in partners:
+        current = [a for a in alerts_for(h, p, read_state(p["id"]), now) + host_alerts(h) if a["level"] != "info"]
+        with state(p["id"]) as st:
+            for a in current:
+                if a["code"] not in st.get("told", []):
+                    log("warning", a["text"], partner=p["id"], name=p["name"], alert=a["code"])
+            st["told"] = [a["code"] for a in current]
+
+
+# ---- this machine as a host ----------------------------------------------------------------------
+
+
+def check_place(place):
+    if not isinstance(place, str) or not PLACE_RE.fullmatch(place) or ".." in place.split("/"):
+        raise Problem("Choose the folder for the copies, as an absolute path.")
+    place = os.path.realpath(place)
+    if not PLACE_RE.fullmatch(place):
+        raise Problem("The folder is a link to one whose name cannot be used.")
+    if not os.path.isdir(place):
+        raise Problem("The folder %s does not exist." % place)
+    try:
+        with tempfile.TemporaryDirectory(dir=place, prefix=".hangar-buddy-") as d:
+            path = os.path.join(d, "a")
+            write_file(path, "")
+            if IS_ROOT:
+                os.chown(path, 0, 65534)
+            os.link(path, path + "b")
+    except OSError as e:
+        raise Problem("%s cannot be used: its file system needs owners and hard links. (%s)" % (place, e.strerror))
+    return place
+
+
+def set_up(params):
+    """The folder and the space for all buddies, and where they can reach this machine."""
+    require_enabled()
+    if not find_server():
+        raise Problem("restic's rest-server is not installed.")
+    h = load_host() or {"port": PORT, "holdDays": 30, "staleDays": 7, "addresses": [], "spaceBytes": None}
+    before = dict(h)
+    for key in ("spaceBytes", "holdDays", "staleDays"):
+        if key in params:
+            h[key] = params[key]
+    check_numbers(h)
+    if "place" not in h:
+        h["place"] = check_place(params.get("place"))
+    elif params.get("place") not in (None, h["place"]):
+        raise Problem("The folder cannot be changed while Hangar uses it.")
+    wanted = params.get("addresses", h["addresses"])
+    if not isinstance(wanted, list) or not wanted:
+        raise Problem("Choose at least one address this machine listens on.")
+    h["addresses"] = sorted({check_address(a) for a in wanted})
+    if "caCert" not in h:
+        h["caCert"], h["caKey"] = make_authority()
+    if h["addresses"] != before["addresses"]:
+        h["tlsCert"], h["tlsKey"] = certify((h["caCert"], h["caKey"]), h["addresses"])
+    if "place" not in before:
+        make_place(h)
+    store(host_path(), h)
+    systemctl("stop", SERVER + ".service")
+    said(apply())
+    return {}
+
+
+def said(trouble, pid=None):
+    for who, message in trouble or []:
+        if who in ("", pid):
+            raise Problem(message)
+
+
+# ---- pairing ------------------------------------------------------------------------------------
+#
+# A code is one more password on the same server, for ten minutes, and leads to a section
+# that holds nothing but this pairing. It has the addresses, the fingerprint of the
+# certificate and that password. The other side connects, compares the fingerprint
+# BEFORE it sends anything, and leaves a request: its name and the hash of a password it
+# has made up. Both screens then show the same digits, made from the certificate and
+# that request. The one who keeps the copy accepts, and the answer has the rest.
+#
+# A request is an uploaded file whose name is its checksum, and the answer is a file the
+# other side can read. There is no protocol and no server of our own.
+
+
+def invite_path():
+    return os.path.join(RUN_DIR, "code.json")
+
+
+def open_invite():
+    """The code that is good now, or None."""
+    try:
+        code = read_json(invite_path())
+        return code if time.time() < code["expires"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def pair_dir(h):
+    return os.path.join(home_of(h), "serve", "pair")
+
+
+def end_invite():
+    """Take the password of the code away, and what the pairing has left."""
+    remove(invite_path())
+    with contextlib.suppress(Problem):
+        h = load_host()
+        if h:
+            shutil.rmtree(pair_dir(h), ignore_errors=True)
+
+
+def end_code():
+    """The timer, ten minutes after a code was made, and the cancel button."""
+    end_invite()
+    if enabled():
+        apply()
+
+
+def digits(certificate_digest, request):
+    """What both sides compare: twenty digits, about 66 bits."""
+    number = int.from_bytes(hashlib.sha256(b"hangar-buddy-pairing-1\0" + certificate_digest + request).digest(), "big")
+    text = "%020d" % (number % 10 ** 20)
+    return " ".join(text[i:i + 4] for i in range(0, 20, 4))
+
+
+def new_id(name):
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:14].strip("-") or "buddy"
+    taken, n, pid = set(known_ids()) | {"pair"}, 1, base
+    while pid in taken:
+        n += 1
+        pid = "%s-%d" % (base, n)
+    return pid
+
+
+def invite(params):
+    require_enabled()
+    h = need_host()
+    if params.get("again"):
+        p = load_partner(params["again"])
+        code = {"id": p["id"], "name": p["name"], "again": True}
+    else:
+        name = check_name(params.get("name"))
+        code = {"id": new_id(name), "name": name}
+    end_invite()            # one at a time, and the newest counts
+    code.update(secret=secrets.token_urlsafe(24), expires=time.time() + CODE_SECONDS)
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    ids = ensure_account()
+    with home(h):
+        pass
+    os.makedirs(os.path.join(pair_dir(h), "keys"))
+    os.chmod(pair_dir(h), 0o755)
+    if IS_ROOT:
+        os.chown(os.path.join(pair_dir(h), "keys"), *ids)
+    write_json(invite_path(), code)
+    try:
+        said(apply())
+        systemctl("stop", CODE + ".timer")
+        systemctl("start", CODE + ".timer")
+        for address in h["addresses"]:
+            wait_for(address, h["port"], h["tlsCert"])
+    except Problem:
+        end_code()
+        raise
+    # Those of a VPN first: they also work when the other machine is somewhere else.
+    vpn = {a["address"] for a in addresses() if a["vpn"]}
+    order = sorted(h["addresses"], key=lambda a: a not in vpn)
+    text = json.dumps([order, h["port"], b64(cert_digest(h["tlsCert"])), code["secret"]], separators=(",", ":"))
+    return {"id": code["id"], "code": "hangar-buddy-1." + b64(text.encode()), "expires": code["expires"],
+            "addresses": order, "port": h["port"]}
+
+
+def wait_for(address, port, cert):
+    """Until the server answers, and it is ours: the port may belong to something else."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE             # the comparison below is the check
+    begin, taken = time.monotonic(), False
+    since = begin
+    while True:
+        now = time.monotonic()
+        if taken and now - begin < STARTING_SECONDS and starting(SERVER + ".service"):
+            since = now             # its time to answer begins when it has started
+        if now - since >= (ANSWER_SECONDS if taken else 5):
+            break
+        try:
+            with within(5), socket.create_connection((address, port), timeout=5) as plain:
+                # systemd takes the connection, also when the server behind it cannot start.
+                taken = True
+                with context.wrap_socket(plain) as tls:
+                    found = tls.getpeercert(binary_form=True)
+            if hashlib.sha256(found).digest() == cert_digest(cert):
+                return
+            taken = False
+            break
+        except (OSError, ValueError):
+            time.sleep(0.1)
+    if taken:
+        raise Problem("The server for the copies does not answer. The journal of %s.service on this "
+                      "machine says why." % SERVER)
+    raise Problem("This machine cannot listen on %s port %d. Is the address one of its own, "
+                  "and the port free?" % (address, port))
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def unb64(text):
+    return base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+
+
+def requests(h):
+    """(the one valid request or None, whether there was more than one, whether it is finished)"""
+    try:
+        with folder(pair_dir(h), "keys") as fd:
+            found = read_messages(fd)
+    except OSError:
+        return None, False, False
+    asked = {n: m for n, m in found.items() if isinstance(m.get("hash"), str) and
+             HASH_RE.fullmatch(m["hash"]) and isinstance(m.get("name"), str)}
+    if len(asked) != 1:
+        return None, len(asked) > 1, False
+    name, message = next(iter(asked.items()))
+    return dict(message, id=name), False, any(m.get("done") == name for m in found.values())
+
+
+def invitation():
+    """What the screen of the one who keeps the copy asks for every few seconds."""
+    code = open_invite()
+    if not code:
+        return {"state": "expired"}
+    h = need_host()
+    request, conflict, finished = requests(h)
+    if conflict:
+        # Someone else had the code as well. Nobody can say which one is the buddy.
+        end_code()
+        return {"state": "conflict"}
+    if code.get("accepted"):
+        if finished:
+            end_code()
+        return {"state": "done" if finished else "accepted"}
+    if not request:
+        return {"state": "waiting", "expires": code["expires"]}
+    return {"state": "request", "name": check_name(request["name"]), "expires": code["expires"],
+            "digits": digits(cert_digest(h["tlsCert"]), bytes.fromhex(request["id"]))}
+
+
+def accept(params):
+    require_enabled()
+    current = invitation()
+    # What the person saw is what gets accepted, not what has arrived since.
+    if current["state"] != "request" or current["digits"] != params.get("digits"):
+        raise Problem("The request has changed or expired. Start again with a new code.")
+    h, code = need_host(), open_invite()
+    request, conflict, _finished = requests(h)
+    if not may_pair(1 if request else 2 if conflict else 0, not code, bool(code and code.get("accepted")), bool(request) and
+                    digits(cert_digest(h["tlsCert"]), bytes.fromhex(request["id"])) == params["digits"]):
+        raise Problem("The request has changed. Start again with a new code.")
+    pid = code["id"]
+    if code.get("again"):
+        p = dict(load_partner(pid), passwordHash=request["hash"], paused=False)
+    else:
+        p = {"version": 1, "id": pid, "name": code["name"], "created": time.time(),
+             "passwordHash": request["hash"], "paused": False}
+    make_section(h, pid)
+    save_partner(p)
+    with state(pid) as st:
+        st.pop("ended", None)
+        st["name"] = p["name"]
+    with home(h) as fd, folder("serve", pid, "info", "keys", start=fd) as box:
+        for name in names_in(box):
+            os.unlink(name, dir_fd=box)
+    said(apply(), pid)
+    arrived()
+    with home(h) as fd, folder("serve", "pair", start=fd) as top:
+        write_plain(top, "config", {"v": 2, "name": socket.gethostname()[:60], "user": pid, "port": h["port"],
+                                    "ca": h["caCert"]})
+    write_json(invite_path(), dict(code, accepted=True))
+    return {"id": pid}
+
+
+# ---- pairing, the side that sends --------------------------------------------------------------
+
+
+def ask(method, address, port, path, user, password, body=None, pin=None, ca=None):
+    """One HTTPS request, to a server known by its fingerprint or by its authority."""
+    if pin:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE         # the fingerprint below is the check
+    else:
+        context = ssl.create_default_context(cadata=ca)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    conn = http.client.HTTPSConnection(address, port, timeout=10, context=context)
+    try:
+        return exchange(conn, method, path, user, password, body, pin)
+    except ssl.SSLError as e:
+        raise Problem("There is no secure connection to %s: %s" % (address, e.reason or e))
+    except (OSError, http.client.HTTPException) as e:
+        raise Unreachable("%s does not answer on port %d. (%s)" % (address, port, e))
+    finally:
+        conn.close()
+
+
+def exchange(conn, method, path, user, password, body, pin):
+    with within(REQUEST_SECONDS):
+        conn.connect()
+        if pin and not secrets.compare_digest(
+                hashlib.sha256(conn.sock.getpeercert(binary_form=True)).digest(), pin):
+            raise Problem("The machine that answered is not the one that made this code. Nothing was sent to it.")
+        login = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
+        conn.request(method, path, body=body, headers={"Authorization": "Basic " + login})
+        res = conn.getresponse()
+        return res.status, res.read(1 << 16)
+
+
+class Unreachable(Problem):
+    pass
+
+
+def leave_message(value, *args, **kwargs):
+    body = json.dumps(value, sort_keys=True).encode()
+    name = hashlib.sha256(body).hexdigest()
+    path = kwargs.pop("folder")
+    status, _ = ask("POST", *args[:2], path + "/keys/" + name, *args[2:], body=body, **kwargs)
+    if status in (401, 403):
+        raise Problem("The code is not valid any more. Ask for a new one.")
+    if status != 200:
+        raise Problem("The other machine refused the request (%d)." % status)
+    return bytes.fromhex(name)
+
+
+def join_path():
+    return os.path.join(RUN_DIR, "join.json")
+
+
+def join(params):
+    require_enabled()
+    code = "".join(str(params.get("code") or "").split())
+    try:
+        kind, text = code.split(".")
+        found, port, pin, secret = json.loads(unb64(text))
+        pin, found = unb64(pin), [check_address(a) for a in found][:16]
+        if kind != "hangar-buddy-1" or not found or len(pin) != 32 or \
+                not re.fullmatch(r"[A-Za-z0-9_-]{32}", secret):
+            raise ValueError
+        whole(port, 1024, 65535, "The port")
+    except (ValueError, TypeError, RecursionError):
+        raise Problem("That is not a complete code. Copy all of it, from hangar-buddy-1 to the end.")
+    password = secrets.token_urlsafe(32)
+    request = {"v": 2, "name": check_name(params.get("name") or socket.gethostname()),
+               "hash": password_hash(password)}
+    trouble = []
+    for address in found:
+        try:
+            name = leave_message(request, address, port, "pair", secret, folder="/pair", pin=pin)
+            break
+        except Unreachable as e:
+            trouble.append(str(e))
+    else:
+        raise Problem(" ".join(trouble))
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    write_json(join_path(), {"address": address, "port": port, "pin": b64(pin), "secret": secret,
+                             "password": password, "request": name.hex()})
+    return {"digits": digits(pin, name)}
+
+
+def joined():
+    """The answer, once the other side has accepted: a repository for Hangar to add."""
+    require_enabled()
+    try:
+        j = read_json(join_path())
+    except (OSError, ValueError):
+        raise Problem("There is no pairing under way.")
+    pin = unb64(j["pin"])
+    try:
+        status, body = ask("GET", j["address"], j["port"], "/pair/config", "pair", j["secret"], pin=pin)
+    except Unreachable:
+        raise Problem("The other side has closed the pairing, or its ten minutes are over. Ask for a new code.")
+    if status == 404:
+        return {"state": "pending"}
+    try:
+        a = json.loads(body.decode("utf-8"))
+        user, port, name, ca = check_id(a["user"]), a["port"], check_name(a["name"]), a["ca"]
+        whole(port, 1024, 65535, "The port")
+        if status != 200 or not isinstance(ca, str) or not PEM_RE.fullmatch(ca):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise Problem("The answer of the other machine cannot be used.")
+
+    # Paired again: the same place under the same authority keeps its repository.
+    repo_id, repo, existing = None, {}, False
+    for rid, r in buddy_repos().items():
+        with contextlib.suppress(OSError):
+            with open(r.get("caCertFile") or "", encoding="ascii") as fh:
+                if r.get("restUser") == user and fh.read() == ca:
+                    repo_id, repo, existing = rid, r, True
+    if not existing:
+        base = "buddy-" + (re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40].strip("-") or "copy")
+        repo_id, n = base, 1
+        while os.path.exists(os.path.join(REPO_DIR, repo_id + ".json")):
+            n += 1
+            repo_id = "%s-%d" % (base, n)
+        repo = {"id": repo_id, "label": name, "checkEveryDays": 14}
+    ca_path = os.path.join(REPO_DIR, repo_id + ".pem")
+    try:
+        os.makedirs(REPO_DIR, mode=0o700, exist_ok=True)
+        write_file(ca_path, ca)
+    except OSError as e:
+        raise Problem("The repository cannot be stored in %s. If it is a locked store, unlock it. (%s)"
+                      % (REPO_DIR, e))
+    url = "https://%s:%d/%s/repo/"
+    repo.update(kind="rest", buddy=True, url=url % (host(j["address"]), port, user),
+                restUser=user, restPassword=j["password"], caCertFile=ca_path)
+    with contextlib.suppress(Problem):
+        leave_message({"v": 1, "done": j["request"]}, j["address"], j["port"], "pair", j["secret"],
+                      folder="/pair", pin=pin)
+    remove(join_path())
+    return {"state": "ready", "repo": repo, "existing": existing}
+
+
+# ---- the side that sends, afterwards ---------------------------------------------------------------
+
+
+def load_repo(rid):
+    if not isinstance(rid, str) or not REPO_ID_RE.fullmatch(rid):
+        raise Problem("That is not a usable repository id.")
+    repo = buddy_repos().get(rid)
+    m = repo and re.fullmatch(r"https://(\[[0-9a-fA-F:.]+\]|[^/:@]+):([0-9]+)/([a-z0-9-]+)/repo/", str(repo.get("url")))
+    if not m:
+        raise Problem("The repository %s cannot be read, or it does not belong to a buddy." % rid)
+    try:
+        with open(repo["caCertFile"], encoding="ascii") as fh:
+            ca = fh.read()
+    except (OSError, KeyError) as e:
+        raise Problem("The certificate of this buddy cannot be read. (%s)" % e)
+    return repo, (m.group(1).strip("[]"), int(m.group(2))), "/%s/info" % m.group(3), ca
+
+
+def peer(rid):
+    """What the one who keeps our copy says about it."""
+    repo, where, path, ca = load_repo(rid)
+    try:
+        status, body = ask("GET", *where, path + "/config", repo["restUser"], repo["restPassword"], ca=ca)
+    except Problem as e:
+        return {"reachable": False, "text": str(e)}
+    if status == 401:
+        return {"reachable": False, "text": "Your buddy does not accept this machine any more. Pair again."}
+    try:
+        info = json.loads(body.decode("utf-8")) if status == 200 else {}
+        numbers = {k: info[k] for k in ("free", "used", "holdDays", "lastReceived")
+                   if isinstance(info.get(k), (int, float)) and not isinstance(info[k], bool)}
+    except (ValueError, AttributeError, RecursionError):
+        numbers = {}
+    return dict(numbers, reachable=True)
+
+
+def leave(rid):
+    """End the pairing from the sending side. The copy stays where it is."""
+    told = False
+    with contextlib.suppress(Problem):
+        repo, where, path, ca = load_repo(rid)
+        leave_message({"v": 1, "ended": True, "at": int(time.time())}, *where, repo["restUser"],
+                      repo["restPassword"], folder=path, ca=ca)
+        told = True
+    if rid not in buddy_repos():
+        raise Problem("That repository does not belong to a buddy.")
+    for jid, job in jobs_for({rid}).items():
+        systemctl("disable", "--now", "hangar-backup@%s.timer" % jid)
+        systemctl("stop", "hangar-backup@%s.service" % jid)
+        write_json(os.path.join(JOB_DIR, jid + ".json"), dict(job, enabled=False), 0o644)
+    for suffix in (".json", ".key", ".env", ".pem"):
+        remove(os.path.join(REPO_DIR, rid + suffix))
+    return {"told": told}
+
+
+# ---- the side that keeps, afterwards ------------------------------------------------------------------
+
+
+def update(pid, params):
+    require_enabled()
+    p = load_partner(pid)
+    if "name" in params:
+        p["name"] = check_name(params["name"])
+    if "paused" in params:
+        p["paused"] = params["paused"] is True
+    if "limitBytes" in params:
+        p["limitBytes"] = params["limitBytes"] and whole(params["limitBytes"], SMALLEST, 1 << 60, "The limit, in bytes,")
+    save_partner(p)
+    with state(pid) as st:
+        st["name"] = p["name"]
+    said(apply(), pid)
+    if "limitBytes" in params:
+        arrived()
+    return {}
+
+
+def restore_removed(pid):
+    require_enabled()
+    h, p = need_host(), load_partner(pid)
+    # Nothing may be removed while it is being put back, and the server counts again.
+    systemctl("stop", SERVER + ".socket", SERVER + ".service")
+    try:
+        count = put_back(h, p)
+        review(h, p)
+    finally:
+        apply()
+    return {"files": count}
+
+
+def acknowledge(pid):
+    with state(pid) as st:
+        st.pop("unusual", None)
+        st["seen"] = sorted(st.get("gone") or {})
+    return {}
+
+
+def forget_partner(pid, params):
+    """Unpair from the keeping side. Data goes only if the word for it was said."""
+    p, h = load_partner(pid), need_host()
+    delete = params.get("data") == "delete"
+    if not delete and params.get("data") != "keep":
+        raise Problem("Say whether the stored data is kept or deleted.")
+    base, kept = home_of(h), None
+    with home(h):
+        save_partner(dict(p, paused=True))
+        apply()                             # the password is gone before the data is touched
+        systemctl("stop", SERVER + ".service")
+        own_section(h, pid, None)
+        parts = [os.path.join(base, "serve", pid), os.path.join(base, "held", pid)]
+        if delete:
+            for path in parts:
+                shutil.rmtree(path)
+        else:
+            kept = os.path.join(base, "ended", pid + time.strftime("-%Y%m%d-%H%M%S"))
+            os.mkdir(kept, 0o700)
+            for path in parts:
+                os.rename(path, os.path.join(kept, os.path.basename(os.path.dirname(path))))
+    for path in (partner_path(pid), state_path(pid), os.path.join(STATE_DIR, ".%s.lock" % pid)):
+        remove(path)
+    apply()
+    if not known_ids() and not open_invite():
+        drop_account()
+    return {"kept": kept}
+
+
+# ---- what the page shows ------------------------------------------------------------------------------
+
+
+def addresses():
+    """The private addresses of this machine: a VPN first, then the way out, then others."""
+    def ask_ip(*args):
+        try:
+            return json.loads(run(["ip", "-j"] + list(args)).stdout or "[]")
+        except ValueError:
+            return []
+    out = {r.get("dev") for r in ask_ip("route", "show", "default")}
+    found = []
+    for link in ask_ip("addr"):
+        name = str(link.get("ifname"))
+        if link.get("operstate") == "DOWN":
+            continue
+        vpn = bool(re.match(r"(tailscale|wt|wg|netbird|nebula|zt|tun)", name))
+        for a in link.get("addr_info", []):
+            with contextlib.suppress(Problem):
+                address = check_address(a.get("local"))
+                if not ipaddress.ip_address(address).is_loopback:
+                    found.append({"address": address, "interface": name, "vpn": vpn, "main": vpn or name in out})
+    return sorted(found, key=lambda f: (not f["vpn"], not f["main"], ":" in f["address"]))
+
+
+def status():
+    on, now, h, alerts = enabled(), time.time(), None, []
+    try:
+        h = load_host()
+        if h and on:
+            with home(h):
+                pass
+            alerts = host_alerts(h)
+            if any(not p["paused"] for p in good_partners()[0]) and not (active(DOOR + ".socket") and active(SERVER + ".socket")):
+                alerts.append({"code": "closed", "level": "danger",
+                               "text": "This machine does not listen for its buddies. The journal has the reason."})
+    except Problem as e:
+        alerts = [{"code": "unreadable", "level": "danger", "text": str(e)}]
+    partners = []
+    for pid in known_ids():
+        st = read_state(pid)
+        row = {"id": pid, "name": st.get("name") or pid, "live": st.get("live", 0), "held": st.get("held", 0),
+               "heldFiles": st.get("heldFiles", 0), "snapshots": st.get("snapshots", 0),
+               "lastReceived": st.get("lastReceived"), "paused": False, "limitBytes": None, "alerts": []}
+        try:
+            p = load_partner(pid)
+            row.update(name=p["name"], paused=p["paused"], limitBytes=p.get("limitBytes"), alerts=alerts_for(h, p, st, now) if on and h else [])
+        except Problem as e:
+            row["alerts"] = [{"code": "unreadable", "level": "danger", "text": str(e)}]
+        partners.append(row)
+    sends = [{"repo": rid, "name": r.get("label") or rid, "url": r.get("url"), "jobs": sorted(jobs_for({rid})),
+              "ready": os.path.exists(os.path.join(REPO_DIR, rid + ".key"))} for rid, r in buddy_repos().items()]
+    shown = h and dict({k: h[k] for k in ("place", "spaceBytes", "addresses", "port", "holdDays", "staleDays")},
+                       used=used_by_all())
+    return {"enabled": on, "host": shown, "alerts": alerts, "partners": partners, "sends": sends,
+            "server": bool(find_server()), "addresses": addresses() if on else [], "hostname": socket.gethostname()[:60]}
+
+
+COMMANDS = {
+    # name: (function, whether it takes an id, whether it reads its settings from stdin)
+    "status": (status, False, False), "apply": (lambda: apply() and None, False, False),
+    "set-up": (set_up, False, True), "invite": (invite, False, True), "invitation": (invitation, False, False),
+    "accept": (accept, False, True), "end-code": (end_code, False, False),
+    "join": (join, False, True), "joined": (joined, False, False),
+    "peer": (peer, True, False), "leave": (leave, True, False),
+    "update": (update, True, True), "put-back": (restore_removed, True, False),
+    "acknowledge": (acknowledge, True, False), "remove": (forget_partner, True, True),
+    # for the units
+    "watch": (watch, False, False), "arrived": (arrived, False, False), "prepare": (prepare, False, False),
+    "serve": (serve, False, False),
+}
+
+
+def main(argv):
+    try:
+        command = COMMANDS.get(argv[1] if len(argv) > 1 else "")
+        if not command or len(argv) != 2 + command[1]:
+            raise Problem("usage: hangar-buddy %s [ID]" % "|".join(COMMANDS))
+        args = list(argv[2:])
+        if command[2]:
+            try:
+                params = json.load(sys.stdin)
+            except ValueError:
+                params = None
+            if not isinstance(params, dict):
+                raise Problem("The settings on standard input are not a JSON object.")
+            args.append(params)
+        result = command[0](*args)
+        if result is not None:
+            json.dump(result, sys.stdout, sort_keys=True)
+            sys.stdout.write("\n")
+        return 0
+    except (Problem, OSError) as e:
+        sys.stderr.write("%s\n" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
