@@ -1399,18 +1399,19 @@ test('a retention setting that is not understood is refused, not passed over', (
 // ---------------------------------------------------------- the regular check
 
 // Runs a job once for each answer of `restic check`, and returns [exit, status, checked].
-async function checks(answers, id = 'vols') {
+async function checks(answers, id = 'vols', ls = '') {
     const job = { id, repo: 'main', sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
     const stub = `#!/bin/sh
 case " $* " in
 *" check "*) echo x >> "$HANGAR_CONF_DIR/checked"; cat "$HANGAR_CONF_DIR/answer" >&2; test ! -s "$HANGAR_CONF_DIR/answer"; exit;;
-*" ls "*) exit 0;;
+*" ls "*) cat "$HANGAR_CONF_DIR/ls" >&2; test ! -s "$HANGAR_CONF_DIR/ls"; exit;;
 esac
 echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
 `;
     return withStubHost(job, { restic: stub }, async (host) => {
         fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'),
             JSON.stringify(Object.assign({}, LOCAL_REPO, { checkEveryDays: 30 })));
+        fs.writeFileSync(path.join(host.dir, 'ls'), ls);
         const count = path.join(host.dir, 'checked');
         fs.writeFileSync(count, '');
         return answers.map((answer) => {
@@ -1451,4 +1452,9 @@ test('a problem that was found stands until a check succeeds', async () => {
 
 test('a job can have the name of the file a check is recorded in', async () => {
     assert.deepEqual(await checks(['', ''], 'check-main'), [[0, 'ok', true], [0, 'ok', false]]);
+});
+
+test('a snapshot that cannot be listed is not a check that has passed', async () => {
+    assert.deepEqual(await checks(['', ''], 'vols', 'Fatal: tree 1234 not found\n'), [[5, 'check-failed', true], [5, 'check-failed', true]]);
+    assert.deepEqual(await checks(['', ''], 'vols', 'dial tcp: i/o timeout\n'), [[0, 'ok', true], [0, 'ok', true]]);
 });

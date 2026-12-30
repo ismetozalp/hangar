@@ -2327,33 +2327,37 @@ def check_interval(repo):
 
 
 def sample_file(argv, env):
-    """One random file of a snapshot as (path, size), or None when it has none.
+    """Return (exit code, one random file of a snapshot as (path, size), stderr).
+
+    The file is None when the snapshot has none. That is no problem, and a snapshot that
+    cannot be listed is one.
 
     Reservoir sampling over the stream: a snapshot can hold millions of files, and
     every one of them has the same chance without the list being kept.
     """
     chosen, seen = None, 0
-    proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True)
-    try:
-        for line in proc.stdout:
-            try:
-                node = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(node, dict) or node.get("type") != "file":
-                continue
-            size, path = node.get("size"), node.get("path")
-            if not is_number(size) or not 0 < size <= SAMPLE_MAX_BYTES or not isinstance(path, str):
-                continue
-            seen += 1
-            if random.randrange(seen) == 0:
-                chosen = (path, size)
-        proc.wait()
-    except BaseException:
-        stop_restic(proc)
-        raise
-    return chosen if proc.returncode == 0 else None
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr:
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True)
+        try:
+            for line in proc.stdout:
+                try:
+                    node = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(node, dict) or node.get("type") != "file":
+                    continue
+                size, path = node.get("size"), node.get("path")
+                if not is_number(size) or not 0 < size <= SAMPLE_MAX_BYTES or not isinstance(path, str):
+                    continue
+                seen += 1
+                if random.randrange(seen) == 0:
+                    chosen = (path, size)
+            proc.wait()
+        except BaseException:
+            stop_restic(proc)
+            raise
+        stderr.seek(0)
+        return proc.returncode, chosen, stderr.read()
 
 
 def restore_sample(argv, env):
@@ -2438,8 +2442,16 @@ def run_regular_check(plan, env, repo_id, snapshot):
     if code != 0:
         record["error"] = "restic check found a problem (exit %d)" % code
     elif snapshot:
-        sample = sample_file(plan["ls"] + [snapshot], env)
-        if sample:
+        code, sample, stderr = sample_file(plan["ls"] + [snapshot], env)
+        if code == EXIT_CANCELLED:
+            raise Interrupted(None)
+        why = check_postponed(code, stderr)
+        if why and stays_due(why):
+            return known_problem
+        if code != 0:
+            record.update(ok=False, error="listing the new snapshot failed")
+            log("error", "listing the new snapshot failed", exit_code=code, error=last_line(stderr))
+        elif sample:
             code, count, stderr = restore_sample(plan["dump"] + [snapshot, sample[0]], env)
             if code == EXIT_CANCELLED:
                 raise Interrupted(None)
