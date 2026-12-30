@@ -1395,3 +1395,50 @@ test('a retention setting that is not understood is refused, not passed over', (
         assert.throws(() => plan(dir, job.id), /unknown retention setting/);
     });
 });
+
+// ---------------------------------------------------------- the regular check
+
+// Runs a job once for each answer of `restic check`, and returns [exit, status, checked].
+async function checks(answers, id = 'vols') {
+    const job = { id, repo: 'main', sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
+    const stub = `#!/bin/sh
+case " $* " in
+*" check "*) echo x >> "$HANGAR_CONF_DIR/checked"; cat "$HANGAR_CONF_DIR/answer" >&2; test ! -s "$HANGAR_CONF_DIR/answer"; exit;;
+*" ls "*) exit 0;;
+esac
+echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
+`;
+    return withStubHost(job, { restic: stub }, async (host) => {
+        fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'),
+            JSON.stringify(Object.assign({}, LOCAL_REPO, { checkEveryDays: 30 })));
+        const count = path.join(host.dir, 'checked');
+        fs.writeFileSync(count, '');
+        return answers.map((answer) => {
+            fs.writeFileSync(path.join(host.dir, 'answer'), answer);
+            const before = fs.statSync(count).size;
+            const r = require('node:child_process').spawnSync('python3', [HELPER, id], { env: host.env, encoding: 'utf8' });
+            return [r.status, host.state().status, fs.statSync(count).size > before];
+        });
+    });
+}
+
+test('a server that answers with an error leaves the check due, but not for ever', async () => {
+    const busy = 'Fatal: unexpected HTTP response (503): 503 Service Unavailable\n';
+    const due = [0, 'ok', true];
+    const failed = [5, 'check-failed', true];
+    assert.deepEqual(await checks([busy, busy, busy, busy, '', '']), [due, due, failed, failed, due, [0, 'ok', false]]);
+    // A check that works in between starts the count again, and an outage is not counted.
+    assert.deepEqual(await checks(['server response unexpected: 502 Bad Gateway (502)', 'context deadline exceeded',
+        'dial tcp 10.0.0.1:8000: connection refused', 'dial tcp 10.0.0.1:8000: connection refused']), [due, due, due, due]);
+});
+
+test('damaged data is reported at once, whatever else the server says', async () => {
+    const failed = [5, 'check-failed', true];
+    for (const text of ['ciphertext verification failed\n503 Service Unavailable\n', 'hash mismatch\ndial tcp: i/o timeout\n',
+        'Fatal: repository contains errors\n'])
+        assert.deepEqual(await checks([text]), [failed], text);
+});
+
+test('a job can have the name of the file a check is recorded in', async () => {
+    assert.deepEqual(await checks(['', ''], 'check-main'), [[0, 'ok', true], [0, 'ok', false]]);
+});

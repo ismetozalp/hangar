@@ -177,7 +177,8 @@ backup from filling a home connection. The **regular check** runs after a backup
 once it is due: restic reads a random 5% of the data back, and one random file of
 the new snapshot is restored into nothing and compared. A problem marks the job
 *Backed up, but the check failed*. A server that cannot be reached is not a
-problem with the data, so the check just stays due.
+problem with the data, so the check just stays due. The same goes for a server that
+answers with an error of its own, such as 503, unless that happens three times in a row.
 
 ### Why sign-in needs a command on your own computer
 

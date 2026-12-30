@@ -131,7 +131,7 @@ test('a damaged repository turns the job red although the snapshot was written',
                 bytes[bytes.length >> 1] ^= 0xff;
                 fs.writeFileSync(file, bytes);
             }
-        fs.rmSync(h.at('state/check-rest.json'));
+        fs.rmSync(h.at('state/_check-rest.json'));
         const job = JSON.parse(fs.readFileSync(h.at('jobs/j.json'), 'utf8'));
         fs.writeFileSync(h.at('jobs/j.json'), JSON.stringify(Object.assign(job, { retention: null })));
         const res = h.run();

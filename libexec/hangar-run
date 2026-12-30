@@ -2240,6 +2240,18 @@ def list_snapshots(guard, env):
 CHECK_SUBSET = "5%"
 SAMPLE_MAX_BYTES = 256 * 1024 * 1024
 
+# A server that is overloaded or restarting says nothing about the data either.
+SERVER_ERROR_RE = re.compile(
+    r"(\b429 too many requests|\b50[0234] (internal server error|bad gateway|service unavailable|"
+    r"gateway time-?out)|deadline exceeded|client\.timeout|request timeout|slow ?down|"
+    r"reduce your request rate)", re.IGNORECASE)
+# What restic says about data that did arrive and is wrong. It outweighs everything else.
+DAMAGE_RE = re.compile(
+    r"(ciphertext verification failed|does not match|hash mismatch|invalid data)", re.IGNORECASE)
+# A server with a failing disk answers with an error for the same file every time. So
+# only this many checks in a row may end like that before it counts as a problem.
+CHECK_POSTPONE_MAX = 2
+
 
 def check_interval(repo):
     """Mirror of HangarRepos.checkInterval: whole days, or None for no check."""
@@ -2304,6 +2316,27 @@ def restore_sample(argv, env):
         return proc.returncode, count, stderr.read()
 
 
+def check_postponed(code, stderr):
+    """Why a check that failed says nothing about the data, or None if it does."""
+    if code == 0 or DAMAGE_RE.search(stderr):
+        return None
+    kind = classify_run(code, stderr)
+    if kind in ("NETWORK", "REPO_LOCKED", "AUTH_EXPIRED"):
+        return kind
+    return "SERVER_ERROR" if kind == "GENERIC" and SERVER_ERROR_RE.search(stderr) else None
+
+
+def write_check(path, record):
+    try:
+        os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(record, fh, sort_keys=True)
+            fh.write("\n")
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        log("warning", "could not record the regular check", error=str(e))
+
+
 def run_regular_check(plan, env, repo_id, snapshot):
     """Check the repository when it is due; return the record, or None.
 
@@ -2312,18 +2345,29 @@ def run_regular_check(plan, env, repo_id, snapshot):
     """
     if not plan:
         return None
-    path = os.path.join(STATE_DIR, "check-%s.json" % repo_id)
+    # No id starts with an underscore, so this is never the state file of a job.
+    path = os.path.join(STATE_DIR, "_check-%s.json" % repo_id)
     last = read_previous(path)
     if last.get("ok") is True and is_number(last.get("at")) and \
             0 <= time.time() - last["at"] < plan["days"] * 86400:
         return None
 
+    server_errors = last.get("server_errors")
+    server_errors = server_errors if isinstance(server_errors, int) else 0
+
+    def stays_due(why):
+        if why == "SERVER_ERROR":
+            if server_errors >= CHECK_POSTPONE_MAX:
+                return False
+            write_check(path, dict(last, server_errors=server_errors + 1))
+        log("warning", "the regular check could not finish and stays due", kind=why)
+        return True
+
     code, _summary, _errors, stderr = stream_restic(plan["check"], env, "regular check")
     if code == EXIT_CANCELLED:
         raise Interrupted(None)
-    kind = classify_run(code, stderr)
-    if kind in ("NETWORK", "REPO_LOCKED", "AUTH_EXPIRED"):
-        log("warning", "the regular check could not run and stays due", kind=kind)
+    why = check_postponed(code, stderr)
+    if why and stays_due(why):
         return None
     record = {"at": time.time(), "ok": code == 0}
     if code != 0:
@@ -2334,8 +2378,8 @@ def run_regular_check(plan, env, repo_id, snapshot):
             code, count, stderr = restore_sample(plan["dump"] + [snapshot, sample[0]], env)
             if code == EXIT_CANCELLED:
                 raise Interrupted(None)
-            if classify_run(code, stderr) in ("NETWORK", "AUTH_EXPIRED"):
-                log("warning", "the sample restore could not run and stays due")
+            why = check_postponed(code, stderr)
+            if why and stays_due(why):
                 return None
             if code != 0 or count != sample[1]:
                 record.update(ok=False, error="restoring a sample file failed")
@@ -2343,14 +2387,10 @@ def run_regular_check(plan, env, repo_id, snapshot):
                     expected_bytes=sample[1], got_bytes=count, exit_code=code)
             else:
                 record["restored_bytes"] = count
-    try:
-        os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
-        with open(path + ".tmp", "w", encoding="utf-8") as fh:
-            json.dump(record, fh, sort_keys=True)
-            fh.write("\n")
-        os.replace(path + ".tmp", path)
-    except OSError as e:
-        log("warning", "could not record the regular check", error=str(e))
+    if why:
+        # Still the same trouble with the server: the next failure is not the first again.
+        record["server_errors"] = server_errors
+    write_check(path, record)
     return record
 
 
