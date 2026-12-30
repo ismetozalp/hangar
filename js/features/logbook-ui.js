@@ -703,6 +703,7 @@
                     // A FUSE mount outlives the page by design, so leaving without
                     // dropping it would strand it until the idle timer fires.
                     root.addEventListener('pagehide', () => { this.releaseMount(); });
+                    root.addEventListener('hangar:repos-changed', () => { this.reposChanged(); });
                 }
                 await this.loadRepos();
             },
@@ -931,6 +932,15 @@
                 } finally {
                     this.endBusy();
                 }
+            },
+
+            // A repository was added, edited or removed on another screen. Without this
+            // the Logbook went on saying "No repositories yet" until a reload.
+            async reposChanged() {
+                await this.loadRepos();
+                const now = this.repos.filter((r) => r.id === this.repoId)[0];
+                if (now) this.repo = now;
+                else if (this.repoId) await this.selectRepo(this.repos.length ? this.repos[0].id : '');
             },
 
             async selectRepo(id) {
