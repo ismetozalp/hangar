@@ -226,6 +226,7 @@
             code: '',
             ownName: '',
             digits: '',
+            expires: 0,
             copied: false,
             removeData: '',
             accepted: false,
@@ -323,7 +324,7 @@
                 if (!got) return;
                 this.invitation = got;
                 this.step = 'code';
-                this.poll(() => this.look());
+                this.poll(() => this.look(), got.expires);
             },
 
             async look() {
@@ -367,6 +368,7 @@
                 const got = await this.attempt(() => Buddy.call(['join'], { code: this.code, name: this.ownName }));
                 if (!got) return;
                 this.digits = got.digits;
+                this.expires = got.expires;
                 this.code = '';
                 this.step = 'compare';
             },
@@ -375,10 +377,11 @@
                 this.step = 'waiting';
                 this.poll(async () => {
                     const got = await Buddy.call(['joined']);
+                    if (got.state === 'ended') this.fail(got.text);
                     if (got.state !== 'ready') return;
                     this.finish();
                     emit('hangar:repository-paired', { repo: got.repo, existing: got.existing });
-                });
+                }, this.expires);
             },
 
             // --- the end ----------------------------------------------------
@@ -416,12 +419,16 @@
                 return null;
             },
 
-            poll(fn) {
+            // Asks again after an error, until the code is over at `expires`: one lost
+            // answer must not end a pairing that two people are in the middle of.
+            poll(fn, expires) {
                 this.stop();
                 if (typeof root.setTimeout !== 'function') return;
                 const again = async () => {
                     const mine = this._timer;
-                    try { await fn(); } catch (e) { this.fail(errorText(e)); }
+                    try { await fn(); } catch (e) {
+                        if (!(Date.now() / 1000 < expires)) this.fail(errorText(e));
+                    }
                     if (this._timer === mine && mine !== null) this._timer = root.setTimeout(again, POLL_MS);
                 };
                 this._timer = root.setTimeout(again, 200);

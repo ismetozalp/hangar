@@ -1780,13 +1780,16 @@ class Unreachable(Problem):
     pass
 
 
+CODE_IS_OVER = "The code is not valid any more. Ask for a new one."
+
+
 def leave_message(value, *args, **kwargs):
     body = json.dumps(value, sort_keys=True).encode()
     name = hashlib.sha256(body).hexdigest()
     path = kwargs.pop("folder")
     status, _ = ask("POST", *args[:2], path + "/keys/" + name, *args[2:], body=body, **kwargs)
     if status in (401, 403):
-        raise Problem("The code is not valid any more. Ask for a new one.")
+        raise Problem(CODE_IS_OVER)
     if status != 200:
         raise Problem("The other machine refused the request (%d)." % status)
     return bytes.fromhex(name)
@@ -1822,13 +1825,28 @@ def join(params):
     else:
         raise Problem(" ".join(trouble))
     os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    # The code was made a little earlier, so by then it is over for certain.
+    until = time.time() + CODE_SECONDS
     write_json(join_path(), {"address": address, "port": port, "pin": b64(pin), "secret": secret,
-                             "password": password, "request": name.hex()})
-    return {"digits": digits(pin, name)}
+                             "password": password, "request": name.hex(), "until": until})
+    return {"digits": digits(pin, name), "expires": until}
 
 
 def joined():
-    """The answer, once the other side has accepted: a repository for Hangar to add."""
+    """The answer, once the other side has accepted: a repository for Hangar to add.
+
+    "ended" is final. Until the code is over, a machine that does not answer is asked again:
+    accepting can start its server again, and a network has its moments.
+    """
+    try:
+        return fetch_answer()
+    except Unreachable:
+        return {"state": "pending"}
+    except Problem as e:
+        return {"state": "ended", "text": str(e)}
+
+
+def fetch_answer():
     require_enabled()
     try:
         j = read_json(join_path())
@@ -1838,8 +1856,12 @@ def joined():
     try:
         status, body = ask("GET", j["address"], j["port"], "/pair/config", "pair", j["secret"], pin=pin)
     except Unreachable:
+        if time.time() < j.get("until", 0):
+            raise
         raise Problem("The other side has closed the pairing, or its ten minutes are over. Ask for a new code.")
-    if status == 404:
+    if status in (401, 403):
+        raise Problem(CODE_IS_OVER)
+    if status == 404 or (status >= 500 and time.time() < j.get("until", 0)):
         return {"state": "pending"}
     try:
         a = json.loads(body.decode("utf-8"))

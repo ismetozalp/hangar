@@ -169,6 +169,37 @@ test('a code used twice, an expired one and a closed dialog all end the pairing'
     });
 });
 
+test('one lost answer does not end a pairing, and after the ten minutes it is shown', () => {
+    const now = () => Date.now() / 1000;
+    let answer = new Error('the connection was lost');
+    return page({ invite: () => ({ id: 'lena', code: 'x', expires: now() + 600, port: 1 }), invitation: () => answer,
+        join: () => ({ digits: '1234', expires: now() + 600 }), joined: () => answer }, async (h) => {
+        const keeps = Ui.hangarBuddyDialog();
+        await keeps.createCode({ name: 'Lena' });
+        const sends = Ui.hangarBuddyDialog();
+        for (const [d, start] of [[keeps, () => {}], [sends, async () => { h.timers.length = 0; await sends.join(); sends.same(); }]]) {
+            await start();
+            await h.tick();
+            assert.equal(d.error, '');
+            assert.equal(h.timers.length, 1, 'it does not ask again');
+        }
+        answer = { state: 'pending' };
+        await h.tick();
+        answer = { state: 'ended', text: 'The code is not valid any more.' };
+        await h.tick();
+        assert.equal(sends.error, 'The code is not valid any more.');
+        assert.equal(h.timers.length, 0);
+        const realNow = Date.now;
+        answer = new Error('the connection was lost');
+        sends.error = '';
+        sends.same();
+        Date.now = () => realNow() + 601e3;
+        try { await h.tick(); } finally { Date.now = realNow; }
+        assert.equal(sends.error, 'the connection was lost');
+        assert.equal(h.timers.length, 0);
+    });
+});
+
 test('sending: the code, the digits, and then the usual way of adding a repository', () => {
     let joined = { state: 'pending' };
     const repo = { id: 'buddy-attic', kind: 'rest', url: 'https://100.64.0.7:28420/lena/repo/', buddy: true };
