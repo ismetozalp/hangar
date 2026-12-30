@@ -31,12 +31,19 @@ test('the space for buddies: checked, and turned into what the helper reads', ()
 });
 
 test('the form starts with the addresses that matter, and later with what is set', () => {
-    const addresses = [{ address: '100.64.0.7', main: true }, { address: 'fd00::1', main: true },
+    const addresses = [{ address: '100.64.0.7', main: true, vpn: true }, { address: 'fd00::1', main: true, vpn: true },
         { address: '192.168.1.2', main: true }, { address: '172.17.0.1', main: false }];
-    assert.deepEqual(B.hostForm({ addresses }).addresses, ['100.64.0.7', '192.168.1.2']);
+    // A VPN is enough when there is one, and without one it is the usual network.
+    assert.deepEqual(B.hostForm({ addresses }).addresses, ['100.64.0.7']);
+    assert.deepEqual(B.hostForm({ addresses: addresses.slice(2) }).addresses, ['192.168.1.2']);
     const host = { place: '/srv', spaceBytes: 2.5e9, addresses: ['10.0.0.2'], holdDays: 14, staleDays: 3 };
     assert.deepEqual(B.hostParams(B.hostForm({ host, addresses })), host);
     assert.deepEqual(B.hostForm(null).addresses, []);
+});
+
+test('the folder is fixed while someone has a copy in it, and a lost one is recognised', () => {
+    assert.deepEqual([null, {}, { host: {}, partners: [] }, { host: {}, partners: [{}] }].map(B.placeIsFixed), [false, false, false, true]);
+    assert.deepEqual([null, { alerts: [{ code: 'full' }] }, { alerts: [{ code: 'unreadable' }] }].map(B.placeIsLost), [false, false, true]);
 });
 
 test('an empty limit is none, and a mistake is not', () => {

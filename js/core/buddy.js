@@ -30,10 +30,22 @@
         const all = (status && status.addresses) || [];
         if (h) return { place: h.place, spaceGB: String(Math.round(h.spaceBytes / GB * 10) / 10),
             addresses: h.addresses.slice(), holdDays: String(h.holdDays), staleDays: String(h.staleDays) };
-        // A VPN and the usual network: a buddy who visits and one who is far away.
-        return { place: '', spaceGB: '500', addresses: all.filter(function (a) { return a.main; })
-            .map(function (a) { return a.address; }).filter(function (a) { return a.indexOf(':') < 0; }),
-        holdDays: '30', staleDays: '7' };
+        // The VPN if there is one: it works from everywhere, and nobody else in the house
+        // reaches the port. The usual network is one click away, for a first copy at home.
+        const main = all.filter(function (a) { return a.main && a.address.indexOf(':') < 0; });
+        const vpn = main.filter(function (a) { return a.vpn; });
+        return { place: '', spaceGB: '500', addresses: (vpn.length ? vpn : main).map(function (a) { return a.address; }),
+            holdDays: '30', staleDays: '7' };
+    }
+
+    // The folder can change while nobody's copy is in it.
+    function placeIsFixed(status) {
+        return !!(status && status.host && (status.partners || []).length);
+    }
+
+    // The disk with the copies is gone, or its settings are.
+    function placeIsLost(status) {
+        return ((status && status.alerts) || []).some(function (a) { return a.code === 'unreadable'; });
     }
 
     // The helper checks everything again. This is for an answer beside the form.
@@ -140,7 +152,7 @@
     }
 
     const HangarBuddy = {
-        HELPER, GB, DAY, isOn, isLocked, hostForm, hostProblems, hostParams, limitBytes, size, percent,
+        HELPER, GB, DAY, isOn, isLocked, hostForm, placeIsFixed, placeIsLost, hostProblems, hostParams, limitBytes, size, percent,
         alertCount, lastComplete, timeLeft, offMessage, call
     };
     root.HangarBuddy = HangarBuddy;

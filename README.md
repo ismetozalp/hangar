@@ -209,7 +209,7 @@ screen, no listener, no systemd unit and no account.
 1. The one who keeps copies says once how much space all buddies may use together, in
    which folder, and on which addresses this machine is reached. Then they enter a
    buddy's name and get a code. It works once, for ten minutes. Nobody can ask to be
-   added at any other time, and before the first buddy nothing listens at all.
+   added at any other time, and nothing listens before the first code.
 2. The other enters it, under **Buddy** or as a backend in **Add repository**.
 3. Both screens show the same twenty digits. Compare them by phone and accept.
 
@@ -226,10 +226,11 @@ password of their own that leads to a section of their own. Each pairing goes on
 pair a second time for the other direction.
 
 The space is shared. To keep one buddy from using all of it, give them a limit under
-**Edit**. Over that limit they are not let in until you raise it.
+**Edit**. Over that limit they can still restore, but not back up or clean up until you
+raise it.
 
-The first copy can be made at home: choose the address of the VPN and of the LAN, back
-up, and move the machine. If an address changes, edit it under **Space** there and in
+The form proposes the address of your VPN if there is one, and otherwise that of the LAN.
+The first copy can be made at home: choose both, back up, and move the machine. If an address changes, edit it under **Space** there and in
 the repository here.
 
 **After losing the machine**, install Hangar on a new one and ask your buddy for
@@ -245,7 +246,7 @@ password nobody can help you, your buddy included.
 | … or your own retention is made to delete them, with many snapshots or false dates | The days are counted by the clock of the machine that keeps the copy, never by a date in a snapshot. If old snapshots disappear in bulk, Hangar warns there and drops nothing until someone answers. |
 | **The one who keeps the copy is curious**, or their machine is broken into | They have encrypted data and no key. They can still delete it, so this does not replace a local backup. |
 | **Buddies fill the disk** | One limit for all together, which counts what is held, and the last 2% of a disk, or the last GiB, are never given away. |
-| **The server program has a hole** | It is restic's own [rest-server](https://github.com/restic/rest-server), with an account of its own, no network besides the connections it is handed, no right to change a stored file, and no sight of the rest of the machine. In front of it is systemd's `systemd-socket-proxyd`. |
+| **The server program has a hole** | It is restic's own [rest-server](https://github.com/restic/rest-server), with an account of its own and no network besides the connections it is handed. It cannot change a stored file or write anywhere else, and it does not see home folders, Hangar's settings or what is put aside. What it removes comes back with **Put back**. In front of it is systemd's `systemd-socket-proxyd`. |
 | **Someone poses as the other machine** | Only its own certificate is accepted. Nothing is sent to anyone else, no password either. |
 | **Someone reads the code** | A second use cancels the pairing, and the digits would not be the same. The certificate in the code is checked before anything is sent. |
 
@@ -265,7 +266,9 @@ period is over.
 
 Stops the listener and the backups to a buddy, removes the units and the account, and
 deletes no stored copy: it stays in its folder, for root only, and is served again when
-you switch back on. **Unpair** asks whether to keep or delete it.
+you switch back on. **Unpair** asks whether to keep or delete it, and if the disk with the
+copies is gone it can forget the buddy without them. The folder can be changed once
+nobody is paired.
 
 ---
 

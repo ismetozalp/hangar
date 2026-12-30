@@ -1506,7 +1506,8 @@ def set_up(params):
         if key in params:
             h[key] = params[key]
     check_numbers(h)
-    if "place" not in h:
+    unused = not known_ids() and not open_invite()
+    if "place" not in h or (unused and params.get("place") not in (None, h["place"])):
         h["place"] = check_place(params.get("place"))
     elif params.get("place") not in (None, h["place"]):
         raise Problem("The folder cannot be changed while Hangar uses it.")
@@ -1518,7 +1519,7 @@ def set_up(params):
         h["caCert"], h["caKey"] = make_authority()
     if h["addresses"] != before["addresses"]:
         h["tlsCert"], h["tlsKey"] = certify((h["caCert"], h["caKey"]), h["addresses"])
-    if "place" not in before:
+    if unused:
         make_place(h)
     store(host_path(), h)
     systemctl("stop", SERVER + ".service")
@@ -1588,6 +1589,10 @@ def digits(certificate_digest, request):
 def new_id(name):
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:14].strip("-") or "buddy"
     taken, n, pid = set(known_ids()) | {"pair"}, 1, base
+    with contextlib.suppress(Problem, OSError), home(need_host()) as fd:
+        for part in ("serve", "held"):
+            with folder(part, start=fd) as d:
+                taken.update(os.listdir(d))
     while pid in taken:
         n += 1
         pid = "%s-%d" % (base, n)
@@ -2007,20 +2012,23 @@ def forget_partner(pid, params):
     if not delete and params.get("data") != "keep":
         raise Problem("Say whether the stored data is kept or deleted.")
     base, kept = home_of(h), None
-    with home(h):
+    with home(h) if what != "leave" else contextlib.nullcontext():
         save_partner(dict(p, paused=True))
         apply()                             # the password is gone before the data is touched
         systemctl("stop", SERVER + ".service")
-        own_section(h, pid, None)
-        parts = [os.path.join(base, "serve", pid), os.path.join(base, "held", pid)]
-        if delete:
-            for path in parts:
-                shutil.rmtree(path)
-        else:
+        parts = [path for path in (os.path.join(base, "serve", pid), os.path.join(base, "held", pid))
+                 if what != "leave" and os.path.lexists(path)]
+        with contextlib.suppress(FileNotFoundError):
+            if parts:
+                own_section(h, pid, None)
+        if parts and what == "keep":
             kept = os.path.join(base, "ended", pid + time.strftime("-%Y%m%d-%H%M%S"))
             os.mkdir(kept, 0o700)
             for path in parts:
                 os.rename(path, os.path.join(kept, os.path.basename(os.path.dirname(path))))
+        elif parts:
+            for path in parts:
+                shutil.rmtree(path)
     for path in (partner_path(pid), state_path(pid), os.path.join(STATE_DIR, ".%s.lock" % pid)):
         remove(path)
     apply()

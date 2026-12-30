@@ -173,7 +173,7 @@
             join() { return emit('hangar:buddy-dialog', { step: 'join', hostname: this.status.hostname }); },
             edit(p) { return emit('hangar:buddy-dialog', { step: 'edit', partner: p }); },
             again(p) { return emit('hangar:buddy-dialog', { step: 'again', partner: p }); },
-            unpair(p) { return emit('hangar:buddy-dialog', { step: 'remove', partner: p }); },
+            unpair(p) { return emit('hangar:buddy-dialog', { step: 'remove', partner: p, status: this.status }); },
             pause(p) { return this.run(p.id, ['update', p.id], { paused: !p.paused }); },
             acknowledge(p) { return this.run(p.id, ['acknowledge', p.id]); },
             finish(s) { return emit('hangar:repository-paired', { repoId: s.repo }); },
@@ -216,6 +216,8 @@
             addresses: [],
             form: Buddy.hostForm(null),
             isNew: true,
+            fixedPlace: false,
+            lostPlace: false,
             name: '',
             limitGB: '',
             problems: [],
@@ -245,7 +247,8 @@
                 this.stop();
                 const status = o.status || {};
                 Object.assign(this, { step: o.step, partner: o.partner || null, addresses: status.addresses || [],
-                    form: Buddy.hostForm(status), isNew: !status.host, name: o.step === 'edit' ? o.partner.name : '',
+                    form: Buddy.hostForm(status), isNew: !status.host, fixedPlace: Buddy.placeIsFixed(status),
+                    lostPlace: Buddy.placeIsLost(status), name: o.step === 'edit' ? o.partner.name : '',
                     limitGB: o.partner && o.partner.limitBytes ? String(o.partner.limitBytes / Buddy.GB) : '',
                     problems: [], error: '', busy: false, invitation: null, request: null, code: '', digits: '',
                     ownName: o.hostname || '', copied: false, removeData: '', accepted: false });

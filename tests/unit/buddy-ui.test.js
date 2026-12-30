@@ -246,6 +246,13 @@ test('editing and unpairing go through the same dialog', () => page({}, async (h
     d.removeData = 'keep';
     await d.remove();
     assert.deepEqual(h.calls.at(-1), ['remove lena', { data: 'keep' }]);
+    assert.equal(d.lostPlace, false);
+    d.open({ step: 'remove', partner: PARTNER, status: Object.assign({}, STATUS, { alerts: [{ code: 'unreadable' }] }) });
+    assert.equal(d.lostPlace, true);
+    d.open({ step: 'host', status: STATUS });
+    assert.equal(d.fixedPlace, true);
+    d.open({ step: 'host', status: Object.assign({}, STATUS, { partners: [] }) });
+    assert.equal(d.fixedPlace, false);
 }));
 
 test('a paired repository is stored before the password is asked, and gets a job afterwards', async () => {

@@ -24,9 +24,9 @@
                         <div class="mb-3">
                             <label class="form-label" for="hangar-buddy-folder">Folder for the copies</label>
                             <div class="input-group">
-                                <input id="hangar-buddy-folder" class="form-control hangar-mono" x-model="form.place" :readonly="!isNew"
+                                <input id="hangar-buddy-folder" class="form-control hangar-mono" x-model="form.place" :readonly="fixedPlace"
                                        placeholder="/srv" autocomplete="off" spellcheck="false">
-                                <button type="button" class="btn btn-outline-secondary" x-show="isNew" @click="browse()">Browse…</button>
+                                <button type="button" class="btn btn-outline-secondary" x-show="!fixedPlace" @click="browse()">Browse…</button>
                             </div>
                         </div>
                         <div class="mb-3" role="group" aria-labelledby="hangar-buddy-where">
@@ -139,6 +139,11 @@
                         <div class="form-check">
                             <input class="form-check-input" type="radio" id="hangar-buddy-delete" value="delete" x-model="removeData">
                             <label class="form-check-label" for="hangar-buddy-delete">Delete it for good. Your buddy loses this copy and all its history.</label>
+                        </div>
+                        <div class="form-check mt-2" x-show="lostPlace">
+                            <input class="form-check-input" type="radio" id="hangar-buddy-leave" value="leave" x-model="removeData">
+                            <label class="form-check-label" for="hangar-buddy-leave">Only forget this buddy. For a disk that is gone: if it
+                                comes back, the copy is still on it.</label>
                         </div>
                     </div>
                 </template>
