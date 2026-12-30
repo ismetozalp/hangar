@@ -121,7 +121,7 @@ install:
 	# --cache-dir explicitly and the directory is created here rather than left to
 	# whichever process happens to run restic first.
 	install -d -m 0700 $(CACHE_DIR)
-	install -d -m 0755 $(SYSCONF)/jobs
+	install -d -m 0700 $(SYSCONF)/jobs
 	printf '%s\n' "$(VERSION)" > $(SYSCONF)/installed-version
 	@echo "Installed hangar $(VERSION) to $(INSTALL_DIR)"
 	@echo "Restart Cockpit with: systemctl try-restart cockpit"
