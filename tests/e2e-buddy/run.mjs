@@ -254,6 +254,40 @@ P`);
         [true, true, true, true, true], 'refusals');
         equal(inside(`touch ${base}/index/probe && rm ${base}/index/probe`), 0, 'its own folder');
         equal(sh('keeper', `nsenter -t ${pid} -n ip -o link | wc -l`), '1', 'networks besides none');
+        // Root writes the password file. The server can read it, and not put another in its place.
+        const dir = '/run/hangar-buddy-server';
+        equal(sh('keeper', `stat -c '%U:%G %a' ${dir} ${dir}/*.*  ${dir}/htpasswd`).split('\n'),
+            ['root:hangar-buddy 750'].concat(Array(4).fill('root:hangar-buddy 640')), 'what the server reads');
+        const account = (c) => on('keeper', `setpriv --reuid hangar-buddy --regid hangar-buddy --clear-groups sh -c '${c}'`).status;
+        equal([account(`cat ${dir}/htpasswd`), account(`ln -sf /etc/shadow ${dir}/x`) !== 0, account(`mv ${dir}/htpasswd ${dir}/y`) !== 0],
+            [0, true, true], 'what the account can do there');
+    });
+
+    await step('over a limit of their own: a restore works, a backup does not, and both do again afterwards', async () => {
+        sh('sender', 'head -c 150000000 /dev/urandom > /srv/files/big');
+        equal(backup().status, 'ok', 'within the limit');
+        const kept = snapshots();
+        const pid = () => sh('keeper', 'systemctl show -p MainPID --value hangar-buddy-server.service');
+        const server = pid();
+        helper('keeper', 'update lena', { limitBytes: 110 << 20 });
+        equal([helper('sender', 'peer buddy-keeper').over, pid()], [true, server], 'over the limit, with the same server');
+        const r = restic('restore latest --target /srv/over');
+        assert(r.status === 0, r.stderr);
+        sh('sender', 'cmp /srv/files/big /srv/over/srv/files/big && rm -r /srv/over && head -c 1000000 /dev/urandom > /srv/files/more');
+        assert(on('sender', 'timeout 10 systemctl start hangar-backup@off-site.service').status !== 0, 'a backup was accepted');
+        sh('sender', 'systemctl stop hangar-backup@off-site.service; rm /srv/files/more /srv/files/big');
+        equal(snapshots(), kept, 'snapshots');
+        helper('keeper', 'update lena', { limitBytes: null });
+        equal(backup().status, 'ok', 'after the limit is gone');
+        before = snapshots();
+    });
+
+    await step('a code nobody uses ends by itself, with everything that was there for it', async () => {
+        helper('keeper', 'invite', { name: 'Mia' });
+        // As the timer does it, in the unit that this takes away when nobody else is paired.
+        sh('keeper', 'systemctl start hangar-buddy-code.service');
+        equal(helper('keeper', 'invitation').state, 'expired', 'the code');
+        equal(sh('keeper', 'ls "/srv/my buddies/hangar-buddy/serve"'), 'lena', 'sections');
     });
 
     await step('another address is added and taken away while the server runs', async () => {

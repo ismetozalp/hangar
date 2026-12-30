@@ -32,11 +32,13 @@ def run_service(unit, listeners=()):
     root = os.environ["HANGAR_RUNTIME_ROOT"]
     name = (values(unit, "RuntimeDirectory") or [None])[0]
     if name: os.makedirs(os.path.join(root, name), exist_ok=True)
+    mounts = []         # a link stands in for each, and like a mount it ends with the service
     for bind in values(unit, "BindPaths"):
         if ":" not in bind: continue        # the same place inside and outside
         src, dst = bind.split(":")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if not os.path.lexists(dst): os.symlink(src, dst)
+        if os.path.islink(dst): os.unlink(dst)      # of a service that was killed with its socket
+        if not os.path.lexists(dst): os.symlink(src, dst); mounts.append(dst)
     log = open(at(unit, "log"), "a")
     ok = all(subprocess.run(c, stdout=log, stderr=log).returncode == 0 for c in command(unit, "ExecStartPre"))
     if ok:
@@ -54,6 +56,7 @@ def run_service(unit, listeners=()):
         open(at(unit, "pid"), "w").write(str(pid))
         os.waitpid(pid, 0)
         os.unlink(at(unit, "pid"))
+    for dst in mounts: os.unlink(dst)
     for c in command(unit, "ExecStopPost"): subprocess.run(c, stdout=log, stderr=log)
     if name: shutil.rmtree(os.path.join(root, name), ignore_errors=True)     # follows no link
     return ok

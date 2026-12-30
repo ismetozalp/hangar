@@ -149,7 +149,66 @@ test('a limit for one buddy is optional, and shuts out only that one', { skip },
     assert.deepEqual(reach(), [false, true]);
     assert.deepEqual(k.buddy(['status']).partners[0].alerts.map((x) => x.code), ['over']);
     k.buddy(['update', a.id], { limitBytes: null });
-    assert.deepEqual(reach(), [true, true]);
+    assert.deepEqual([over()[0], await upload(a)], [[true, false, true], 200]);
+}));
+
+test('someone who is not let in does not make the server start again every ten minutes', { skip }, () => hosts(async (k, s) => {
+    const { repo, id } = pair(k, s);
+    addRepo(s, repo);
+    pair(k, s, { name: 'Ben' });
+    // Files can be put aside, so only the full review finds the fault.
+    fs.renameSync(k.at('place/hangar-buddy/serve/' + id + '/info/keys'), k.at('gone'));
+    const restarts = () => k.calls().filter((c) => c[0] === 'restart').length;
+    look(k);
+    assert.equal(s.buddy(['peer', repo.id]).reachable, false);
+    const before = restarts();
+    k.buddy(['watch']); k.buddy(['watch']);
+    assert.equal(restarts(), before);
+    fs.renameSync(k.at('gone'), k.at('place/hangar-buddy/serve/' + id + '/info/keys'));
+    k.buddy(['watch']);
+    assert.equal(s.buddy(['peer', repo.id]).reachable, true, 'they stay outside after the fault is gone');
+}));
+
+test('the server counts again in the middle of someone\'s work only when the space or the disk is used up', { skip }, () =>
+    hosts(async (k, s) => {
+        const G = 2 ** 30;
+        const again = (...a) => k.python(`print(m["must_count_again"](${a.map((x) => x === true ? 'True' : x === false ? 'False' : x)}))`).trim() === 'True';
+        // excess, space, full, working
+        assert.deepEqual([again(2 * G, 100 * G, false, true), again(2 * G, 100 * G, false, false), again(G / 2, 100 * G, false, false),
+            again(-2 * G, 100 * G, false, false), again(-2 * G, 100 * G, true, true)], [false, true, false, true, false]);
+        assert.deepEqual([again(G / 2, 100 * G, true, true), again(1000, 100 * G, true, true)], [true, false]);
+
+        // The same with a running server, a restic at work, and a disk something else has filled.
+        const { repo, id } = pair(k, s, { spaceBytes: 2 * G });
+        addRepo(s, repo);
+        assert.equal(s.buddy(['peer', repo.id]).reachable, true);
+        fs.writeFileSync(k.at('place/hangar-buddy/serve/' + id + '/repo/locks/' + 'a'.repeat(64)), '');
+        const restarts = (disk) => JSON.parse(k.python(`calls = []
+g = m["after_review"].__globals__
+g["systemctl"] = lambda *a, **kw: calls.append(a[0])
+g["active"] = lambda unit: True
+g["disk_spare"] = lambda h: ${disk}
+m["after_review"](m["load_host"](), [])
+print(json.dumps(calls))`));
+        assert.deepEqual([restarts(50 * G), restarts(0)], [[], ['restart']]);
+    }));
+
+test('what the server reads is in a folder of root, and gone when it stops', { skip }, () => hosts(async (k, s) => {
+    const { repo } = pair(k, s);
+    addRepo(s, repo);
+    assert.equal(s.buddy(['peer', repo.id]).reachable, true);
+    const dir = k.at('run/hangar-buddy-server');
+    const files = () => fs.readdirSync(dir).filter((f) => f !== 'serve').sort();
+    assert.equal((fs.statSync(dir).mode & 0o777).toString(8), '750');
+    assert.deepEqual(files(), ['cert.pem', 'htpasswd', 'key.pem', 'server.json']);
+    for (const f of files()) assert.equal((fs.statSync(path.join(dir, f)).mode & 0o777).toString(8), '640');
+    // systemd gives a RuntimeDirectory= to the account, whoever it belonged to before.
+    assert.doesNotMatch(fs.readFileSync(k.at('units/hangar-buddy-server.service'), 'utf8'), /RuntimeDirectory/);
+    const copies = fs.readdirSync(k.at('place/hangar-buddy/serve'));
+    k.systemctl('stop', 'hangar-buddy-server.service');
+    for (let i = 0; i < 50 && files().length; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(files(), []);
+    assert.deepEqual(fs.readdirSync(k.at('place/hangar-buddy/serve')), copies);
 }));
 
 test('while an alarm waits for an answer nothing is dropped, also with a shorter hold period', { skip }, () => hosts(async (k, s) => {

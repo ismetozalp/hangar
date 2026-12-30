@@ -158,12 +158,14 @@ def log(level, message, **fields):
 # ---- files --------------------------------------------------------------------
 
 
-def write_file(path, content, mode=0o600):
-    """Atomic and private from the first byte."""
+def write_file(path, content, mode=0o600, gid=None):
+    """Atomic and private from the first byte. With `gid`, that group may read it."""
     directory = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if gid is not None and IS_ROOT:
+                os.fchown(fh.fileno(), 0, gid)
             os.fchmod(fh.fileno(), mode)
             fh.write(content)
             fh.flush()
@@ -811,6 +813,9 @@ def starting(unit):
     return systemctl("is-active", unit).stdout.strip() == "activating"
 
 
+SERVER_FILES = ("htpasswd", "cert.pem", "key.pem", "server.json")
+
+
 def server_dir():
     return os.path.join(RUNTIME_ROOT, SERVER)
 
@@ -926,11 +931,10 @@ After=%(server)s.socket
 [Service]
 User=%(account)s
 Group=%(account)s
-RuntimeDirectory=%(server)s
-RuntimeDirectoryMode=0750
 # As root and outside the sandbox: puts every file aside. If it fails, nobody gets in.
 ExecStartPre=+%(helper)s prepare
 ExecStart=%(helper)s serve
+ExecStopPost=+%(helper)s stopped
 BindPaths=%(serve)s:%(root)s/%(server)s/serve
 ReadWritePaths=%(root)s/%(server)s/serve
 # A large place on a slow disk takes a while to look through.
@@ -1032,6 +1036,10 @@ def remove_units():
     systemctl("daemon-reload")
     systemctl("reset-failed", *ALL_UNITS)
     shutil.rmtree(door_dir(), ignore_errors=True)
+    stopped()
+    for path in (os.path.join(server_dir(), "serve"), server_dir()):
+        with contextlib.suppress(OSError):
+            os.rmdir(path)
 
 
 # ---- on, off and the state in between ------------------------------------------------------
@@ -1219,19 +1227,34 @@ def cert_digest(pem):
 
 
 def password_hash(password):
-    """The form rest-server reads. SHA-1 without a salt is only sound because the
-    password is never chosen by anyone: it is always 256 random bits."""
+    """The form rest-server reads. SHA-1 without a salt is only sound because no person
+    chooses the password: 256 random bits for a buddy, 192 for a code, which is good for
+    ten minutes."""
     return "{SHA}" + base64.b64encode(hashlib.sha1(password.encode("ascii")).digest()).decode("ascii")
 
 
 # ---- the server ------------------------------------------------------------------------
 
 
-def give(path, content):
+def give(name, content):
     """A file for the server: it may read, and not change it."""
-    write_file(path, content, 0o640)
-    if IS_ROOT:
-        os.chown(path, 0, account()[1])
+    write_file(os.path.join(server_dir(), name), content, 0o640, account()[1])
+
+
+def make_server_dir():
+    """What the server reads, in a folder of root. In one of its own the server could swap
+    a name while root writes there. So it is no RuntimeDirectory=, which systemd gives
+    to the account."""
+    os.makedirs(os.path.join(server_dir(), "serve"), mode=0o755, exist_ok=True)
+    with folder(server_dir()) as fd:
+        set_owner(fd, 0, account()[1], 0o750)
+
+
+def stopped():
+    """ExecStopPost, as root. By name and never recursive: the copies are mounted in here
+    while the server runs."""
+    for name in SERVER_FILES:
+        remove(os.path.join(server_dir(), name))
 
 
 def passwords(partners):
@@ -1252,7 +1275,7 @@ def refresh_passwords(h, partners):
     with open(path, encoding="ascii") as fh:
         if fh.read() == text:
             return
-    give(path, text)
+    give("htpasswd", text)
     systemctl("kill", "--signal=HUP", SERVER + ".service")
     time.sleep(0.2)
 
@@ -1274,12 +1297,11 @@ def prepare():
         pass
     partners, trouble = good_partners()
     good, more = look_through(h, [p for p in partners if not p["paused"]])
-    directory = os.path.realpath(server_dir())
-    give(os.path.join(directory, "htpasswd"), passwords(good))
-    give(os.path.join(directory, "cert.pem"), h["tlsCert"])
-    give(os.path.join(directory, "key.pem"), h["tlsKey"])
-    give(os.path.join(directory, "server.json"),
-         json.dumps({"limit": size_limit(h), "blocked": [pid for pid, _ in trouble + more]}))
+    make_server_dir()
+    give("htpasswd", passwords(good))
+    give("cert.pem", h["tlsCert"])
+    give("key.pem", h["tlsKey"])
+    give("server.json", json.dumps({"limit": size_limit(h), "blocked": [pid for pid, _ in trouble + more]}))
 
 
 def find_server():
@@ -2016,7 +2038,7 @@ COMMANDS = {
     "acknowledge": (acknowledge, True, False), "remove": (forget_partner, True, True),
     # for the units
     "watch": (watch, False, False), "arrived": (arrived, False, False), "prepare": (prepare, False, False),
-    "serve": (serve, False, False),
+    "serve": (serve, False, False), "stopped": (stopped, False, False),
 }
 
 
