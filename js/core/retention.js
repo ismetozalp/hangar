@@ -21,6 +21,14 @@
     // budget and silently thinned away. It is never optional.
     const GROUP_BY = ['--group-by', 'host,paths'];
 
+    // Every snapshot of a job carries this tag with the id of the job. A repository can
+    // be shared, and the policy of one job must not thin the backups of another job or
+    // another machine: the runner only forgets what has the tag of its own job and the
+    // name of its own machine. Must match JOB_TAG in libexec/hangar-run.
+    const JOB_TAG = 'hangar-job=';
+
+    function jobTag(jobId) { return JOB_TAG + jobId; }
+
     // Ordered: emission order of toArgs() and reading order of describe().
     // `word` is the noun phrase describe() uses for the bucket.
     const COUNT_KEYS = [
@@ -365,6 +373,7 @@
     }
 
     const HangarRetention = {
+        JOB_TAG, jobTag,
         PRESETS, DEFAULT_PRESET, GROUP_BY, COUNT_KEYS,
         preset, normalize, parseDuration, toArgs, validate, describe, estimateCount
     };

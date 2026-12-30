@@ -41,7 +41,11 @@ run missed while the machine was asleep fires when it wakes.
 
 **Automatic thinning.** The **Rolling** retention preset keeps 24 hourly, 30
 daily, 52 weekly and 12 monthly snapshots, grouped per host and path. Old
-snapshots age out on their own; you never manage them by hand.
+snapshots age out on their own; you never manage them by hand. Jobs and machines can
+share a repository: every snapshot carries a tag with its job (`hangar-job=nightly`), and
+the retention and the size limit of a job only ever remove snapshots of that job on that
+machine. One without the tag counts as the job's own if the machine, the paths and the
+other tags are exactly the same. Anything else is left for you to delete in the Logbook.
 
 **The Logbook.** Scroll back through every moment your data was captured and
 browse the filesystem exactly as it was. This is a real

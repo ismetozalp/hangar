@@ -445,6 +445,10 @@
         const over = typeof r.remaining === 'number' && Number.isFinite(r.remaining) && r.remaining > 0
             ? formatSize(r.remaining)
             : null;
+        const others = Number.isSafeInteger(r.others) && r.others > 0
+            ? ' The repository also holds ' + r.others + ' snapshot' + (r.others === 1 ? '' : 's') +
+                ' of other jobs or machines, which this job never deletes.'
+            : '';
         const stillOver = over ? 'still ' + over + ' over its size limit' : 'still over its size limit';
 
         switch (r.action) {
@@ -464,14 +468,14 @@
         case 'floor-reached':
             if (r.reason === 'no-snapshots')
                 return 'Stopped: the repository is ' + stillOver + ' and has no snapshots ' +
-                    'left to delete. The size limit cannot be met by deleting backups.';
+                    'left to delete. The size limit cannot be met by deleting backups.' + others;
             if (r.reason === 'undatable')
                 return 'Stopped: the repository is ' + stillOver + ', but its snapshots ' +
                     'carry no usable timestamps, so hangar cannot tell which is oldest ' +
                     'and deleted nothing.';
             return 'Stopped: the repository is ' + stillOver + ', but deleting another ' +
                 'snapshot would leave fewer backups than the minimum. Nothing more was ' +
-                'deleted — raise the limit, or back up less data.';
+                'deleted — raise the limit, or back up less data.' + others;
 
         case 'exhausted':
             return 'Stopped after the maximum number of prune passes with the repository ' +

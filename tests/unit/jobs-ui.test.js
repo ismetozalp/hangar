@@ -555,7 +555,8 @@ test('backupOpts turns a stored job into restic run options', () => {
     assert.equal(opts.passwordFile, '/etc/hangar/repos/nas.key');
     assert.deepEqual(opts.paths, ['/etc', '/home']);
     assert.deepEqual(opts.excludes, ['*.tmp']);
-    assert.deepEqual(opts.tags, ['nightly']);
+    // The mark of the job first, as the runner sets it, and then the user's own.
+    assert.deepEqual(opts.tags, ['hangar-job=nightly', 'nightly']);
     assert.equal(opts.oneFileSystem, true);
 });
 
@@ -1680,6 +1681,7 @@ test('backupOpts never throws, whatever the stored job holds', () => {
         assert.doesNotThrow(() => backupOpts(bad, '/srv', '/k'));
     });
     assert.deepEqual(backupOpts(null, '/srv', '/k').paths, []);
+    assert.deepEqual(backupOpts({}, '/srv', '/k').tags, [], 'a mark without a job');
 });
 
 test('validateForm never throws, for any shape of form or taken list', () => {

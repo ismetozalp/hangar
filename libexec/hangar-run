@@ -34,6 +34,7 @@ import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -58,13 +59,13 @@ LIBVIRT_XML_DIR = os.environ.get("HANGAR_LIBVIRT_XML_DIR", "/var/lib/hangar/libv
 # one is not. 20s mirrors TIMEOUT_MS in js/core/sources-libvirt.js.
 CMD_TIMEOUT = float(os.environ.get("HANGAR_CMD_TIMEOUT", "20"))
 
-# restic exit codes we care about (see docs/CONVENTIONS.md).
 # Steps that change something take as long as the work does. A container gets its own
 # grace period to stop, and a dump reads a whole database. Killing either after 20s
 # would fail the backup of exactly the databases that are large.
 STEP_TIMEOUT = float(os.environ.get("HANGAR_STEP_TIMEOUT", "600"))
 DUMP_TIMEOUT = float(os.environ.get("HANGAR_DUMP_TIMEOUT", "21600"))
 
+# restic exit codes we care about (see docs/CONVENTIONS.md).
 EXIT_READ_ERRORS = 3
 EXIT_REPO_MISSING = 10
 EXIT_REPO_LOCKED = 11
@@ -994,6 +995,46 @@ def retention_args(policy):
     return args
 
 
+# ---- whose snapshots --------------------------------------------------------
+#
+# A repository can hold the backups of several jobs and several machines, and a policy
+# or a size limit of one job says nothing about the others. So every snapshot carries
+# the mark of its job, and this helper only ever removes snapshots of its own job on
+# this machine.
+
+# Must match JOB_TAG in js/core/retention.js.
+JOB_TAG = "hangar-job="
+
+
+def this_host():
+    """The host name restic puts into a snapshot."""
+    return os.environ.get("RESTIC_HOST") or socket.gethostname()
+
+
+def flag_values(argv, flag):
+    return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
+
+
+def ownership(job_id, paths, flags):
+    """What identifies the snapshots of this job. `flags` holds the user's own tags."""
+    tags = {t.strip() for value in flag_values(flags, "--tag") for t in value.split(",")}
+    return {"host": this_host(), "tag": JOB_TAG + job_id,
+            "paths": sorted({os.path.normpath(p) for p in paths}), "tags": sorted(tags - {""})}
+
+
+def is_marked(snapshot, own):
+    return snapshot.get("hostname") == own["host"] and own["tag"] in (snapshot.get("tags") or [])
+
+
+def is_unmarked_own(snapshot, own):
+    """A snapshot this job made before there were marks: the same machine, exactly the
+    same paths, exactly the same tags. Anything less certain is not ours to remove."""
+    tags = snapshot.get("tags") or []
+    return snapshot.get("hostname") == own["host"] and \
+        not any(str(t).startswith(JOB_TAG) for t in tags) and \
+        sorted(set(tags)) == own["tags"] and sorted(set(snapshot.get("paths") or [])) == own["paths"]
+
+
 # ---- the size guard ---------------------------------------------------------
 #
 # A mirror of js/core/sizeguard.js, duplicated for the same reason repo_url and
@@ -1445,22 +1486,33 @@ def build_plan(job, repo):
     base = ["restic", "-r", url, "--password-file", pwfile,
             "--cache-dir", RESTIC_CACHE_DIR]
 
-    backup = base + ["backup", "--json"] + flags
     for tag in str_list(job.get("tags"), "tags", job.get("id")):
-        backup.extend(["--tag", tag])
-    backup.extend(["--"] + paths)
+        flags.extend(["--tag", tag])
+    own = ownership(job["id"], paths, flags)
+    backup = base + ["backup", "--json", "--host", own["host"], "--tag", own["tag"]] + flags + ["--"] + paths
 
     plan = {
         "backup": backup, "forget": None, "guard": None, "env": backend_env(repo),
         "sources": sources, "pre": pre, "post": post, "warnings": warnings,
     }
+    plan.update(own=own, unmarked=None)
     ret = retention_args(job.get("retention"))
     if ret:
         # One command, not two. `forget` takes an EXCLUSIVE lock of its own —
         # measured, after splitting it from --prune on the assumption that it
         # did not — so separating them only creates a second operation that can
         # be blocked by the same thing.
-        plan["forget"] = base + ["forget", "--json", "--prune"] + ret
+        plan["forget"] = base + ["forget", "--json", "--prune", "--host", own["host"],
+                                 "--tag", own["tag"]] + ret
+        # The older snapshots of this job, see forget_unmarked().
+        select = ["--host", own["host"], "--tag", own["tag"], "--tag", ",".join(own["tags"])]
+        for path in own["paths"]:
+            select += ["--path", path]
+        plan["unmarked"] = {
+            "snapshots": base + ["snapshots", "--json", "--host", own["host"]],
+            "select": base + ["--no-lock", "forget", "--dry-run", "--json"] + select + ret,
+            "forget": base + ["forget", "--json", "--prune"],
+        }
 
     guard = guard_config(repo, warnings)
     if guard:
@@ -1481,6 +1533,9 @@ def build_plan(job, repo):
     check_argv(plan["backup"], "backup")
     if plan["forget"]:
         check_argv(plan["forget"], "forget")
+    if plan["unmarked"]:
+        for key in ("snapshots", "select", "forget"):
+            check_argv(plan["unmarked"][key], "unmarked-" + key)
     if plan["guard"]:
         for key in ("stats", "snapshots", "forget"):
             check_argv(plan["guard"][key], "guard-" + key)
@@ -2017,6 +2072,40 @@ def remember_repo_size(repo_id, size, snapshots):
         return False
 
 
+def forget_unmarked(unmarked, own, env, repo_id):
+    """Apply the policy to what this job stored before its snapshots had a mark.
+
+    Return (exit code, stderr) of the removal. `restic forget` cannot be told "exactly
+    these paths and no mark", so restic chooses in a dry run over the old and the new
+    snapshots together, and only what is certainly ours is then removed by its id. A
+    list that cannot be read removes nothing.
+    """
+    if not unmarked:
+        return 0, ""
+    snapshots = list_snapshots(unmarked, env)
+    if snapshots is None:
+        return 0, ""
+    ours = {s["id"] for s in snapshots if is_unmarked_own(s, own) and isinstance(s.get("id"), str)}
+    others = sum(1 for s in snapshots if s.get("id") not in ours and
+                 not any(str(t).startswith(JOB_TAG) for t in s.get("tags") or []))
+    if others:
+        log("info", "snapshots of this machine that no job of hangar can claim are left alone", count=others)
+    if not ours:
+        return 0, ""
+    code, out, err = run_reader(unmarked["select"], env)
+    groups = json_document(out)
+    if code != 0 or not isinstance(groups, list):
+        log("warning", "could not apply the retention policy to older snapshots",
+            exit_code=code, error=last_line(err))
+        return 0, ""
+    gone = [s["id"] for g in groups if isinstance(g, dict) for s in g.get("remove") or [] if s.get("id") in ours]
+    if not gone:
+        return 0, ""
+    log("info", "applying the retention policy to older snapshots of this job", removing=len(gone))
+    code, _summary, _errors, stderr = forget_with_lock_retry(unmarked["forget"] + gone, env, repo_id)
+    return code, stderr
+
+
 def list_snapshots(guard, env):
     """Every snapshot in the repository, or None when the list could not be read.
 
@@ -2025,7 +2114,7 @@ def list_snapshots(guard, env):
     """
     code, out, err = run_reader(guard["snapshots"], env)
     if code != 0:
-        log("warning", "could not list snapshots for the size guard",
+        log("warning", "could not list the snapshots",
             exit_code=code, error=last_line(err))
         return None
     doc = json_document(out)
@@ -2060,8 +2149,12 @@ def guard_stop(reason, remaining, error):
     return out
 
 
-def run_size_guard(guard, env, repo_id=None):
+def run_size_guard(guard, env, own, repo_id=None):
     """Keep the repository under its size limit; return the record, or None.
+
+    The size is that of the whole repository, but only snapshots of this job are ever
+    forgotten and counted for the floor. What others keep there is not ours to delete,
+    so a repository they have filled stays over its limit, and that is reported.
 
     The shape is forced by deduplication: forget the oldest -> prune -> measure ->
     ask again. How much a forget frees cannot be known before it is done, so the
@@ -2086,6 +2179,7 @@ def run_size_guard(guard, env, repo_id=None):
     # would die with a NameError instead of reporting the interruption.
     snapshot_count = None
     iterations = 0
+    others = None
     forgotten = []
     stopped_by = None
 
@@ -2112,11 +2206,13 @@ def run_size_guard(guard, env, repo_id=None):
                     outcome = guard_stop("unknown-size", guard_over_by(current, limit),
                                          "the snapshots could not be listed")
                     break
+                mine = [s for s in snapshots if is_marked(s, own) or is_unmarked_own(s, own)]
+                others = len(snapshots) - len(mine)
 
                 outcome = plan_trim({
                     "currentBytes": current,
                     "limitBytes": limit,
-                    "snapshots": snapshots,
+                    "snapshots": mine,
                     "minSnapshots": guard["minSnapshots"],
                     "iterations": iterations,
                     "maxIterations": guard["maxIterations"],
@@ -2169,6 +2265,8 @@ def run_size_guard(guard, env, repo_id=None):
         "max_iterations": guard["maxIterations"],
         "seconds": round(time.time() - started, 3),
     }
+    if others:
+        record["others"] = others
     if outcome.get("error"):
         record["error"] = outcome["error"]
     if stopped_by is not None:
@@ -2188,7 +2286,7 @@ def run_size_guard(guard, env, repo_id=None):
         log("warning", "the repository is still %s over its size limit" % format_size(remaining),
             reason=record["reason"], action=record["action"], limit=guard["limit"],
             size=format_size(current), over_bytes=remaining,
-            deleted=len(forgotten), passes=iterations,
+            deleted=len(forgotten), passes=iterations, snapshots_of_others=others or 0,
             min_snapshots=guard["minSnapshots"], max_iterations=guard["maxIterations"],
             error=record.get("error"))
     elif forgotten:
@@ -2300,8 +2398,10 @@ def run_job(argv, run):
     repo = read_json(os.path.join(CONF_DIR, "repos", "%s.json" % repo_id))
     if not isinstance(repo, dict):
         die(1, "repository file is not an object", repo=repo_id)
-    # The name of the file, whatever stands in it: the id leads to the password file.
+    # The names of the files, whatever stands in them: one leads to the password file,
+    # the other marks the snapshots.
     repo["id"] = repo_id
+    job["id"] = job_id
 
     plan = build_plan(job, repo)
 
@@ -2399,7 +2499,9 @@ def run_job(argv, run):
         raise stopped_in_cleanup
 
     if plan["forget"]:
-        fcode, _fsummary, _ferrors, fstderr = forget_with_lock_retry(plan["forget"], env, repo_id)
+        fcode, fstderr = forget_unmarked(plan["unmarked"], plan["own"], env, repo_id)
+        if fcode == 0:
+            fcode, _fsummary, _ferrors, fstderr = forget_with_lock_retry(plan["forget"], env, repo_id)
         if fcode == EXIT_CANCELLED:
             raise Interrupted(None)     # restic got the signal and we did not
         if fcode != 0:
@@ -2418,7 +2520,7 @@ def run_job(argv, run):
     # asked for, and the guard only exists to catch what that policy did not keep
     # small enough. Running it first would delete snapshots retention would have
     # removed for free.
-    guard_record = run_size_guard(plan.get("guard"), env, repo_id)
+    guard_record = run_size_guard(plan.get("guard"), env, plan["own"], repo_id)
     if guard_record:
         record["size_guard"] = guard_record
         if "interrupted" in guard_record:

@@ -1059,13 +1059,15 @@
     // Options for HangarRestic.run('backup', …) built from a stored job.
     function backupOpts(job, repoUrl, passwordFile) {
         const src = mergeFilesystemSources(job);
+        const id = isObj(job) ? str(job.id) : '';
         const opts = {
             repoUrl: repoUrl,
             passwordFile: passwordFile,
             paths: src.paths,
             excludes: src.excludes,
             oneFileSystem: src.oneFileSystem,
-            tags: src.tags
+            // The mark of the job, as the runner sets it. Its retention looks for it.
+            tags: (id ? [M('HangarRetention').jobTag(id)] : []).concat(src.tags)
         };
         if (src.excludeFile.length) opts.excludeFile = src.excludeFile[0];
         return opts;

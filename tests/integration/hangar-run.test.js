@@ -164,7 +164,7 @@ test('retention args agree with js/core/retention.js', () => {
     withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
         const p = plan(dir, 'nightly');
         const jsArgs = Retention.toArgs(SIMPLE_JOB.retention);
-        const pyArgs = p.forget.slice(p.forget.indexOf('--prune') + 1);
+        const pyArgs = policyOf(p.forget);
         assert.deepEqual(pyArgs, jsArgs,
             'python and javascript disagree on retention args');
     });
@@ -1378,7 +1378,7 @@ test('every spelling of a retention setting the page accepts keeps the same snap
     withConfig([LOCAL_REPO], jobs, (dir) => {
         policies.forEach((p, i) => {
             const forget = plan(dir, 'r' + i).forget;
-            assert.deepEqual(forget.slice(forget.indexOf('--prune') + 1), Retention.toArgs(p), JSON.stringify(p));
+            assert.deepEqual(policyOf(forget), Retention.toArgs(p), JSON.stringify(p));
         });
     });
 });
