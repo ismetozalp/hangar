@@ -74,12 +74,18 @@
     const FIELD_ARTICLE = { endpoint: 'an' };
 
     const ID_RE = /^[a-z0-9-]+$/;
-    // The other names restic documents, for a file written by hand.
-    const EXTRA_ENV_FIELDS = {
-        s3: ['AWS_SESSION_TOKEN', 'AWS_REGION', 'AWS_DEFAULT_REGION', 'AWS_PROFILE', 'AWS_SHARED_CREDENTIALS_FILE'],
-        azure: ['AZURE_ACCOUNT_SAS', 'AZURE_ENDPOINT_SUFFIX'],
-        gs: ['GOOGLE_ACCESS_TOKEN']
-    };
+    const ENV_NAME_RE = /^[A-Za-z][A-Za-z0-9_]*$/;
+    // Whose credentials a name in a hand-written map belongs to. Those of another
+    // backend are left out. Every other name is passed on, because only the person who
+    // wrote it knows what it is for: RCLONE_CONFIG_PASS or RESTIC_CACERT, for example.
+    // Must match ENV_OWNERS in libexec/hangar-run.
+    const ENV_OWNERS = { AWS_: 's3', B2_: 'b2', AZURE_: 'azure', GOOGLE_: 'gs', RESTIC_REST_: 'rest' };
+
+    // rclone can reach any of those backends itself, and reads the same names.
+    function belongsTo(kind, name) {
+        return ENV_NAME_RE.test(name) && (kind === 'rclone' ||
+            Object.keys(ENV_OWNERS).every((prefix) => !name.startsWith(prefix) || ENV_OWNERS[prefix] === kind));
+    }
 
     function fail(message, detail) {
         throw Errors.create(Errors.KIND.GENERIC, message, detail === undefined ? null : detail);
@@ -341,14 +347,12 @@
         if (!repo || typeof repo !== 'object') return env;
         const kind = str(repo.kind);
         if (kind === 'rest') Object.assign(env, (splitLogin(repo) || {}).env);
-        if (!Object.hasOwn(ENV_FIELDS, kind)) return env;
-        const map = ENV_FIELDS[kind];
-        const allowed = new Set([...Object.values(map), ...(EXTRA_ENV_FIELDS[kind] || [])]);
+        const map = Object.hasOwn(ENV_FIELDS, kind) ? ENV_FIELDS[kind] : {};
         const extra = repo.credentials;
         if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
             Object.keys(extra).forEach((name) => {
                 const v = credentialText(extra[name]);
-                if (allowed.has(name) && v !== '' && !v.includes(String.fromCharCode(0))) env[name] = v;
+                if (belongsTo(kind, name) && v !== '' && !v.includes(String.fromCharCode(0))) env[name] = v;
             });
         }
         Object.keys(map).forEach((field) => {

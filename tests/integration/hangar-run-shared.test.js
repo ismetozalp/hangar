@@ -81,6 +81,39 @@ test('what a job stored before there were marks still ages out by its policy', {
     assert.deepEqual(r.left(), ['fewer tags', 'nightly', 'nightly', 'nightly']);
 }));
 
+test('a job whose folders have changed still thins what it stored before, if it is alone', { skip }, () => shared((r) => {
+    r.restic('init');
+    for (const n of [1, 2, 3]) r.old('before ' + n, r.at('a'));
+    r.old('unrelated', r.at('repos'));
+    r.old('tagged', '--tag', 'by-hand', r.at('a'));
+    r.old('other machine', '--host', 'elsewhere', r.at('a'));
+    const both = { sources: [{ id: 's', kind: 'filesystem', paths: [r.at('a'), r.at('b')] }] };
+    r.job('nightly', both);
+    // With another job in the repository nobody can say whose they are.
+    r.job('weekly', { sources: [{ id: 's', kind: 'filesystem', paths: [r.at('b')] }] });
+    r.run('nightly');
+    assert.equal(r.left().filter((n) => /^before/.test(n)).length, 3);
+    // Nor with a job file that cannot be read.
+    fs.writeFileSync(r.at('jobs/weekly.json'), '{');
+    r.run('nightly');
+    assert.equal(r.left().filter((n) => /^before/.test(n)).length, 3);
+    fs.rmSync(r.at('jobs/weekly.json'));
+    r.run('nightly');
+    assert.deepEqual(r.left(), ['before 3', 'nightly', 'other machine', 'tagged', 'unrelated']);
+}));
+
+test('the size limit frees space from before the folders of the job changed', { skip }, () => shared((r) => {
+    r.restic('init');
+    const random = () => fs.writeFileSync(r.at('a/file'), require('node:crypto').randomBytes(300000));
+    for (const n of [1, 2, 3, 4]) { random(); r.old('before ' + n, r.at('a')); }
+    random();
+    fs.writeFileSync(r.at('repos/main.json'), JSON.stringify({ id: 'main', kind: 'local', path: r.at('repo'),
+        sizeLimit: '1 MB', minSnapshots: 1 }));
+    r.job('nightly', { retention: null, sources: [{ id: 's', kind: 'filesystem', paths: [r.at('a'), r.at('b')] }] });
+    r.run('nightly');
+    assert.deepEqual(r.left(), ['before 3', 'before 4', 'nightly']);
+}));
+
 test('older snapshots that cannot be listed are kept, and the run goes on', { skip }, () => shared((r) => {
     r.restic('init');
     r.job('nightly');

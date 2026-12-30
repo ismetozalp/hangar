@@ -44,8 +44,10 @@ daily, 52 weekly and 12 monthly snapshots, grouped per host and path. Old
 snapshots age out on their own; you never manage them by hand. Jobs and machines can
 share a repository: every snapshot carries a tag with its job (`hangar-job=nightly`), and
 the retention and the size limit of a job only ever remove snapshots of that job on that
-machine. One without the tag counts as the job's own if the machine, the paths and the
-other tags are exactly the same. Anything else is left for you to delete in the Logbook.
+machine. One without the tag, from before Hangar set it, counts as the job's own if the
+machine, the paths and the other tags are exactly the same. If no other job on the machine
+uses the repository, one path in common is enough, so a job whose folders have changed
+still thins its older snapshots. Anything else is left for you to delete in the Logbook.
 
 **The Logbook.** Scroll back through every moment your data was captured and
 browse the filesystem exactly as it was. This is a real

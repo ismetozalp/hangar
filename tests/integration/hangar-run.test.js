@@ -1121,6 +1121,8 @@ const CREDENTIAL_REPOS = {
         credentials: { AWS_ACCESS_KEY_ID: 'AKIA', AWS_SECRET_ACCESS_KEY: 'shhh' } },
     'both, where the form wins': Object.assign(formRepo('s3', S3_FIELDS),
         { credentials: { AWS_ACCESS_KEY_ID: 'old', AWS_SESSION_TOKEN: 'tok', B2_ACCOUNT_KEY: 'other-backend', HANGAR_TEST_SETTING: 'unrelated' } }),
+    'rclone with an encrypted configuration': { id: 'main', kind: 'rclone', remote: 'x',
+        credentials: { RCLONE_CONFIG_PASS: 'pw', AWS_PROFILE: 'work', RESTIC_CACERT: '/ca.pem' } },
     'unusable values': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b', accessKeyId: '  ',
         credentials: { 'A=B': 'x', AWS_SESSION_TOKEN: null, AWS_PROFILE: '', AWS_REGION: ['x'], AWS_OK: true } },
     'values the two languages could read differently': { id: 'main', kind: 'b2', bucket: 'b',
@@ -1131,7 +1133,7 @@ const CREDENTIAL_REPOS = {
 
 for (const [name, repo] of Object.entries(CREDENTIAL_REPOS)) {
     test('restic gets the same credentials from the runner as from the page: ' + name, async () => {
-        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_', 'HANGAR_TEST_SETTING'];
+        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_', 'RCLONE_', 'RESTIC_CACERT', 'HANGAR_TEST_SETTING'];
         const stub = `#!/bin/sh
 env | grep -E '^(${names.join('|')}|A=)' | sort > "$HANGAR_CONF_DIR/env.$(echo "$*" | grep -q ' forget ' && echo forget || echo backup)"
 echo '{"message_type":"summary","snapshot_id":"deadbeef"}'

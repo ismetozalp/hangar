@@ -412,17 +412,22 @@ ENV_FIELDS = {
     "azure": {"accountName": "AZURE_ACCOUNT_NAME", "accountKey": "AZURE_ACCOUNT_KEY"},
     "gs": {"projectId": "GOOGLE_PROJECT_ID", "keyFile": "GOOGLE_APPLICATION_CREDENTIALS"},
 }
-EXTRA_ENV_FIELDS = {
-    "s3": {"AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_SHARED_CREDENTIALS_FILE"},
-    "azure": {"AZURE_ACCOUNT_SAS", "AZURE_ENDPOINT_SUFFIX"},
-    "gs": {"GOOGLE_ACCESS_TOKEN"},
-}
+ENV_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+# Mirror of ENV_OWNERS in js/core/repos.js: the credentials of another backend are left
+# out, and every other name is passed on.
+ENV_OWNERS = {"AWS_": "s3", "B2_": "b2", "AZURE_": "azure", "GOOGLE_": "gs", "RESTIC_REST_": "rest"}
+
+
+def env_belongs_to(kind, name):
+    # rclone can reach any of those backends itself, and reads the same names.
+    return bool(ENV_NAME_RE.fullmatch(name)) and (kind == "rclone" or all(
+        owner == kind or not name.startswith(prefix) for prefix, owner in ENV_OWNERS.items()))
 
 
 def backend_env(repo):
     """Mirror of HangarRepos.envFor: the credentials restic reads from its environment.
 
-    The selected backend determines which environment names a repository owns.
+    A credentials map written by hand can hold any name but those of another backend.
     The form's fields override the corresponding entries in a credentials map, and the
     login in a URL.
     """
@@ -437,12 +442,11 @@ def backend_env(repo):
 
     kind = repo.get("kind")
     fields = ENV_FIELDS.get(kind, {})
-    allowed = set(fields.values()) | EXTRA_ENV_FIELDS.get(kind, set())
     env = split_login(repo)[1] if kind == "rest" else {}
     creds = repo.get("credentials")
     if isinstance(creds, dict):
         for name, value in creds.items():
-            if name in allowed and text(value):
+            if env_belongs_to(kind, name) and text(value):
                 env[name] = text(value)
     for field, name in fields.items():
         if text(repo.get(field)):
@@ -1054,10 +1058,26 @@ def flag_values(argv, flag):
     return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
 
 
-def ownership(job_id, paths, flags):
+def alone_in(repo_id, job_id):
+    """Whether no other job of this machine backs up to the repository. A job file that
+    cannot be read may be one that does."""
+    directory = os.path.join(CONF_DIR, "jobs")
+    try:
+        for name in os.listdir(directory):
+            if not name.endswith(".json") or name == job_id + ".json":
+                continue
+            with open(os.path.join(directory, name), encoding="utf-8") as fh:
+                if json.load(fh).get("repo") == repo_id:
+                    return False
+    except (OSError, ValueError, AttributeError):
+        return False
+    return True
+
+
+def ownership(job_id, paths, flags, alone):
     """What identifies the snapshots of this job. `flags` holds the user's own tags."""
     tags = {t.strip() for value in flag_values(flags, "--tag") for t in value.split(",")}
-    return {"host": this_host(), "tag": JOB_TAG + job_id,
+    return {"host": this_host(), "tag": JOB_TAG + job_id, "alone": alone,
             "paths": sorted({os.path.normpath(p) for p in paths}), "tags": sorted(tags - {""})}
 
 
@@ -1067,11 +1087,18 @@ def is_marked(snapshot, own):
 
 def is_unmarked_own(snapshot, own):
     """A snapshot this job made before there were marks: the same machine, exactly the
-    same paths, exactly the same tags. Anything less certain is not ours to remove."""
+    same tags, exactly the same paths. Anything less certain is not ours to remove.
+
+    A folder can have been added to the job or taken out since. If no other job of this
+    machine uses the repository, one path in common is enough. Otherwise those snapshots
+    would stay for good, and fill a repository that has a size limit.
+    """
     tags = snapshot.get("tags") or []
+    paths = set(snapshot.get("paths") or [])
     return snapshot.get("hostname") == own["host"] and \
         not any(str(t).startswith(JOB_TAG) for t in tags) and \
-        sorted(set(tags)) == own["tags"] and sorted(set(snapshot.get("paths") or [])) == own["paths"]
+        sorted(set(tags)) == own["tags"] and \
+        (sorted(paths) == own["paths"] or (own["alone"] and not paths.isdisjoint(own["paths"])))
 
 
 # ---- the size guard ---------------------------------------------------------
@@ -1527,7 +1554,7 @@ def build_plan(job, repo):
 
     for tag in str_list(job.get("tags"), "tags", job.get("id")):
         flags.extend(["--tag", tag])
-    own = ownership(job["id"], paths, flags)
+    own = ownership(job["id"], paths, flags, alone_in(repo["id"], job["id"]))
     backup = base + ["backup", "--json", "--host", own["host"], "--tag", own["tag"]] + flags + ["--"] + paths
 
     plan = {
@@ -1545,8 +1572,6 @@ def build_plan(job, repo):
                                  "--tag", own["tag"]] + ret
         # The older snapshots of this job, see forget_unmarked().
         select = ["--host", own["host"], "--tag", own["tag"], "--tag", ",".join(own["tags"])]
-        for path in own["paths"]:
-            select += ["--path", path]
         plan["unmarked"] = {
             "snapshots": base + ["snapshots", "--json", "--host", own["host"]],
             "select": base + ["--no-lock", "forget", "--dry-run", "--json"] + select + ret,
@@ -2103,10 +2128,11 @@ def remember_repo_size(repo_id, size, snapshots):
 def forget_unmarked(unmarked, own, env, repo_id):
     """Apply the policy to what this job stored before its snapshots had a mark.
 
-    Return (exit code, stderr) of the removal. `restic forget` cannot be told "exactly
-    these paths and no mark", so restic chooses in a dry run over the old and the new
-    snapshots together, and only what is certainly ours is then removed by its id. A
-    list that cannot be read removes nothing.
+    Return (exit code, stderr) of the removal. `restic forget` cannot be told which paths
+    count and "no mark", so restic chooses in a dry run over the old and the new snapshots
+    together, and only what is certainly ours is then removed by its id. It groups them by
+    their paths, so the policy keeps its number of each set of folders. A list that cannot
+    be read removes nothing.
     """
     if not unmarked:
         return 0, ""

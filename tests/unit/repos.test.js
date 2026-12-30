@@ -459,6 +459,19 @@ test('an address restic cannot parse is a problem, and no message repeats it', (
     }
 });
 
+test('envFor passes on what was written by hand, except what belongs to another backend', () => {
+    const credentials = { RCLONE_CONFIG_PASS: 'p', RESTIC_CACERT: '/ca.pem', AWS_PROFILE: 'x', B2_ACCOUNT_KEY: 'k',
+        AZURE_ACCOUNT_SAS: 's', GOOGLE_ACCESS_TOKEN: 't', RESTIC_REST_PASSWORD: 'r', 'NOT A NAME': 'n' };
+    const names = (kind) => Object.keys(Repos.envFor({ kind, url: 'https://h/', credentials })).sort();
+    const always = ['RCLONE_CONFIG_PASS', 'RESTIC_CACERT'];
+    assert.deepEqual(names('local'), always);
+    assert.deepEqual(names('sftp'), always);
+    for (const [kind, own] of [['s3', 'AWS_PROFILE'], ['b2', 'B2_ACCOUNT_KEY'], ['azure', 'AZURE_ACCOUNT_SAS'],
+        ['gs', 'GOOGLE_ACCESS_TOKEN'], ['rest', 'RESTIC_REST_PASSWORD']])
+        assert.deepEqual(names(kind), always.concat(own).sort(), kind);
+    assert.deepEqual(names('rclone'), Object.keys(credentials).filter((n) => n !== 'NOT A NAME').sort());
+});
+
 test('envFor omits blank credential values', () => {
     assert.deepEqual(Repos.envFor({ kind: 's3', accessKeyId: 'AKIA1', secretAccessKey: '  ' }),
         { AWS_ACCESS_KEY_ID: 'AKIA1' });

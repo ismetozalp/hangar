@@ -254,6 +254,7 @@ test('a limit never deletes the snapshots of another job or another machine', ()
             SNAPS[3]
         ] };
     withHost(repoWithGuard({ limit: '100 B', minSnapshots: 1 }), JOB, state, (host) => {
+        fs.writeFileSync(path.join(host.dir, 'jobs', 'weekly.json'), JSON.stringify(other(JOB, { id: 'weekly' })));
         const r = host.run();
         assert.equal(r.status, 0, r.stderr);
         assert.deepEqual(guardForgets(host.calls()).map((a) => a.at(-1)[0]), ['3', '4']);
