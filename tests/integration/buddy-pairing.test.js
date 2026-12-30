@@ -55,13 +55,85 @@ test('a code works once: a second request ends the pairing, and a wrong certific
         k.buddy(['end-code']);
         s.refused(['join'], /does not answer/, { code: inv.code });
         s.refused(['join'], /not a complete code/, { code: inv.code.slice(0, -9) });
+        // The timer runs this in a unit of its own. One that stops itself leaves the rest in place.
+        for (const call of k.calls().filter((c) => c[0] === 'stop'))
+            assert.ok(!call.some((u) => /-(code|watch)\.service$/.test(u)), call.join(' '));
     }));
+
+test('a machine that does not answer is asked again until the code is over, and a refusal ends it', { skip }, () =>
+    hosts(async (k, s) => {
+        pair(k, s, { name: 'Ben' });            // so that the server stays when the code is gone
+        const inv = k.buddy(['invite'], { name: 'Anna' });
+        const asked = s.buddy(['join'], { code: inv.code });
+        assert.ok(Math.abs(asked.expires - Date.now() / 1000 - 600) < 30);
+        const state = () => s.buddy(['joined']);
+        const saved = s.json('run/helper/join.json');
+        const change = (more) => s.write('run/helper/join.json', { ...saved, ...more });
+        change({ port: 1 });
+        assert.deepEqual(state(), { state: 'pending' });
+        change({ port: 1, until: 1 });
+        assert.match(state().text, /ten minutes are over/);
+        change({});
+        assert.deepEqual(state(), { state: 'pending' });
+        k.buddy(['end-code']);
+        assert.deepEqual(state(), { state: 'ended', text: 'The code is not valid any more. Ask for a new one.' });
+    }));
+
+test('what a pairing has left and cannot be removed is said, and stops the next one', { skip }, () => hosts(async (k, s) => {
+    setUp(k);
+    s.buddy(['join'], { code: k.buddy(['invite'], { name: 'Anna' }).code });
+    const keys = k.at('place/hangar-buddy/serve/pair/keys');
+    fs.chmodSync(keys, 0o500);
+    try {
+        k.refused(['end-code'], /last pairing has left .*cannot be removed/);
+        assert.deepEqual(k.units(), [], 'the password of the code is still good');
+        k.refused(['invite'], /cannot be removed/, { name: 'Ben' });
+        k.switch(false);
+        k.refused(['apply'], /cannot be removed/);
+    } finally { fs.chmodSync(keys, 0o700); }
+    k.buddy(['apply']);
+    k.switch(true);
+    assert.equal(k.buddy(['invite'], { name: 'Ben' }).id, 'ben');
+}));
+
+test('a buddy whose disk is gone can be forgotten, and the folder can change when nobody is left', { skip }, () =>
+    hosts(async (k, s) => {
+        const got = pair(k, s);
+        fs.mkdirSync(k.at('new'));
+        k.refused(['set-up'], /Unpair every buddy first/, { place: k.at('new') });
+        fs.renameSync(k.at('place'), k.at('unplugged'));
+        k.refused(['remove', got.id], /disk connected/, { data: 'delete' });
+        assert.deepEqual(k.buddy(['remove', got.id], { data: 'leave' }), { kept: null });
+        assert.deepEqual([k.buddy(['status']).partners, k.units()], [[], []]);
+        k.buddy(['set-up'], { place: k.at('new') });
+        assert.equal(k.buddy(['status']).host.place, fs.realpathSync(k.at('new')));
+        assert.equal(pair(k, s).id, 'anna');
+        // The old disk is back. A new Anna does not get the copy of the old one.
+        k.buddy(['remove', 'anna'], { data: 'delete' });
+        fs.renameSync(k.at('unplugged'), k.at('place'));
+        k.buddy(['set-up'], { place: k.at('place') });
+        assert.equal(k.buddy(['invite'], { name: 'Anna' }).id, 'anna-2');
+    }));
+
+for (const data of ['delete', 'keep']) {
+    test('an unpairing that was interrupted can be finished: ' + data, { skip }, () => hosts(async (k, s) => {
+        const got = pair(k, s);
+        fs.rmSync(k.at('place/hangar-buddy/serve/' + got.id), { recursive: true });
+        k.buddy(['remove', got.id], { data });
+        assert.deepEqual(k.buddy(['status']).partners, []);
+        assert.deepEqual(fs.readdirSync(k.at('place/hangar-buddy/held')), []);
+        assert.equal(fs.readdirSync(k.at('place/hangar-buddy/ended')).length, data === 'keep' ? 1 : 0);
+    }));
+}
 
 test('either side can end it: data is only deleted by the one who has it, and only when asked', { skip }, () =>
     hosts(async (k, s) => {
         const got = pair(k, s);
         addRepo(s, got.repo);
+        const timer = 'hangar-backup@nightly.timer';
+        s.systemctl('enable', '--now', timer);
         assert.equal(s.buddy(['leave', got.repo.id]).told, true);
+        assert.notEqual(s.systemctl('is-enabled', timer), 0, 'the timer of the job goes on');
         assert.deepEqual(fs.readdirSync(s.at('etc/repos')), []);
         assert.equal(s.json('etc/jobs/nightly.json').enabled, false);
         k.buddy(['arrived']);

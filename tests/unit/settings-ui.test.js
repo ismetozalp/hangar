@@ -1765,6 +1765,27 @@ test('switching on asks nothing, writes the file first and then lets the machine
     assert.deepEqual([h.calls, h.asked.length], [['apply'], 0]);
 });
 
+test('a machine that cannot follow the switch says why, and the page still shows the Buddy screen', async () => {
+    const h = buddyDeps({ theme: 'nord' });
+    const events = [];
+    const saved = [globalThis.dispatchEvent, globalThis.CustomEvent];
+    globalThis.CustomEvent = class { constructor(type, o) { this.type = type; this.detail = o.detail; } };
+    globalThis.dispatchEvent = (e) => { events.push([e.type, e.detail]); return true; };
+    try {
+        await h.c.load();
+        const D = require('../../js/core/buddy.js');
+        const c = UI.hangarSettingsUi(stubDeps({ config: { mergeGlobal: Config.mergeGlobal, readGlobal: async () => Config.mergeGlobal(h.file.value),
+            writeGlobal: async (g) => { h.file.value = g; } },
+        buddy: Object.assign({}, D, { call: async () => { throw new Error('Is its disk connected?'); } }) }));
+        await c.load();
+        c.form.buddyBackup = true;
+        await c.save();
+        assert.match(String(c.error && c.error.message), /disk connected/);
+        assert.equal(h.file.value.buddyBackup, true);
+        assert.deepEqual(events.filter((e) => e[0] === 'hangar:buddy'), [['hangar:buddy', { on: true }]]);
+    } finally { [globalThis.dispatchEvent, globalThis.CustomEvent] = saved; }
+});
+
 test('switching off says what happens to stored copies, and a refusal changes nothing', async () => {
     const status = { partners: [{ name: 'Lena' }], sends: [{ name: 'Attic' }] };
     for (const answer of [false, true]) {

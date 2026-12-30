@@ -83,7 +83,7 @@ test('settings that are locked away close the door and remove nothing', { skip }
     const got = pair(k, s);
     addRepo(s, got.repo);
     fs.renameSync(k.at('etc/buddy'), k.at('locked'));
-    k.buddy(['apply']);
+    k.refused(['apply'], /locked store/);
     assert.equal(s.buddy(['peer', got.repo.id]).reachable, false);
     const seen = k.buddy(['status']);
     assert.equal(seen.partners[0].name, 'Anna');
@@ -96,8 +96,43 @@ test('settings that are locked away close the door and remove nothing', { skip }
     // A disk that is not connected is the same case. An empty folder is not a place.
     fs.renameSync(k.at('place'), k.at('unplugged'));
     fs.mkdirSync(k.at('place'));
-    k.buddy(['apply']);
+    k.refused(['apply'], /Is its disk connected/);
     assert.equal(s.buddy(['peer', got.repo.id]).reachable, false);
     assert.deepEqual(fs.readdirSync(k.at('place')), []);
+}));
+
+test('a start that fails is reported, and the timer that tries again runs all the same', { skip }, () => hosts(async (k, s) => {
+    const got = pair(k, s);
+    addRepo(s, got.repo);
+    k.stop();
+    for (const u of k.units()) k.systemctl('stop', u);      // a machine that has just started, without its disk
+    fs.renameSync(k.at('place'), k.at('unplugged'));
+    k.refused(['apply'], /Is its disk connected/);
+    assert.equal(k.systemctl('is-active', 'hangar-buddy-watch.timer'), 0, 'nothing tries again');
+    fs.renameSync(k.at('unplugged'), k.at('place'));
+    k.buddy(['watch']);
+    assert.equal(s.buddy(['peer', got.repo.id]).reachable, true);
+}));
+
+test('jobs that were paused stay on the list until they have really started again', { skip }, () => hosts(async (k, s) => {
+    const got = pair(k, s);
+    addRepo(s, got.repo);
+    const timer = 'hangar-backup@nightly.timer';
+    fs.writeFileSync(s.at('units/' + timer), '[Timer]\n');
+    s.systemctl('enable', '--now', timer);
+    s.switch(false); s.buddy(['apply']); s.buddy(['apply']);
+    assert.notEqual(s.systemctl('is-enabled', timer), 0);
+    // Switched on while the store with the repositories is locked: there is no job to be seen.
+    fs.renameSync(s.at('etc/repos'), s.at('locked'));
+    s.switch(true); s.buddy(['apply']);
+    fs.renameSync(s.at('locked'), s.at('etc/repos'));
+    s.buddy(['apply']);
+    assert.equal(s.systemctl('is-enabled', timer), 0, 'the backups never start again');
+    assert.ok(!fs.existsSync(s.at('buddy/paused-jobs')));
+    // One that someone has switched off meanwhile stays off.
+    s.switch(false); s.buddy(['apply']);
+    s.write('etc/jobs/nightly.json', { ...s.json('etc/jobs/nightly.json'), enabled: false });
+    s.switch(true); s.buddy(['apply']);
+    assert.notEqual(s.systemctl('is-enabled', timer), 0);
 }));
 

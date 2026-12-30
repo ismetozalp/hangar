@@ -340,6 +340,7 @@ P`);
         await shot('sender', 'buddy-away');
         hosts('start', 'keeper');
         await until('the sockets are back without anyone', () => listening().length === 1);
+        equal(sh('keeper', 'systemctl is-active hangar-buddy-watch.timer'), 'active', 'the timer that looks after it');
         equal(backup().status, 'ok', 'the next backup');
         before = snapshots();
     });
@@ -407,6 +408,14 @@ P`);
         await k.locator('#hangar-buddy p:has-text("listens for nobody")').waitFor();
         equal([units('keeper'), listening(), account(), sh('keeper', 'ls -A "/srv/my buddies/hangar-buddy/serve" "/srv/my buddies/hangar-buddy/held" | grep -v ":$" | grep . || true')], ['', [], '0', ''], 'what is left');
         equal(sh('keeper', 'systemctl --failed --plain --no-legend | grep hangar || true'), '', 'failed units');
+    });
+
+    await step('the last code ends by itself, and its unit does not stop halfway', async () => {
+        helper('keeper', 'invite', { name: 'Mia' });
+        assert(units('keeper') !== '', 'nothing was started');
+        sh('keeper', 'systemctl start hangar-buddy-code.service');
+        equal([units('keeper'), listening()], ['', []], 'units and listeners');
+        equal(sh('keeper', 'ls -A /run | grep hangar-buddy- || true'), '', 'folders in /run');
     });
 } finally {
     await browser.close();

@@ -815,9 +815,14 @@
 
             // The file is the switch, and this makes the machine follow it.
             async applyBuddy(on) {
-                await D.buddy.call(['apply']);
-                if (root.dispatchEvent && typeof root.CustomEvent === 'function')
-                    root.dispatchEvent(new root.CustomEvent('hangar:buddy', { detail: { on: on } }));
+                try {
+                    await D.buddy.call(['apply']);
+                } finally {
+                    // Also when something went wrong: the setting is stored, and the Buddy
+                    // screen is where the reason stands.
+                    if (root.dispatchEvent && typeof root.CustomEvent === 'function')
+                        root.dispatchEvent(new root.CustomEvent('hangar:buddy', { detail: { on: on } }));
+                }
             },
 
             revert() {
