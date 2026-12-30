@@ -271,3 +271,13 @@ test('a repository is not looked for without privileges', () => withFile(() => {
     await assert.rejects(C.readRepo('nas'), (e) => e.kind === 'ADMIN_REQUIRED');
     assert.deepEqual(asked, ['require']);
 }));
+
+test('a repository file is for root alone, as it can hold keys', async () => {
+    const saved = globalThis.cockpit;
+    const ran = [];
+    globalThis.cockpit = { spawn: async (argv) => { ran.push(argv); }, file: () => ({ replace: async () => { ran.push('written'); } }) };
+    try { await C.writeRepo({ id: 'nas', kind: 'local', path: '/x' }); } finally {
+        if (saved === undefined) delete globalThis.cockpit; else globalThis.cockpit = saved;
+    }
+    assert.deepEqual(ran.slice(1), ['written', ['chmod', '0600', '/etc/hangar/repos/nas.json']]);
+});
