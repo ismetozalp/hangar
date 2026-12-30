@@ -108,6 +108,10 @@ if cmd == "stats":
     sys.exit(0)
 
 if cmd == "forget":
+    if st.get("locked", 0) > 0:
+        st["locked"] -= 1
+        save()
+        sys.exit(11)
     known = set(s["id"] for s in st["snapshots"])
     ids = [a for a in argv if a in known]
     if ids:
@@ -1234,5 +1238,16 @@ test('the file hangar-run writes is the file js/core/reposize.js reads', () => {
                 { size: 11 * GB, snapshots: SNAPS.length + 1, at: raw.at },
                 'the JS side must accept it as a measurement, not reject its shape');
             assert.equal(RepoSize.isStale(raw, raw.at + 1000), false, 'and call it fresh');
+        });
+});
+
+test('a repository that is locked for a moment does not end the size guard', () => {
+    withHost(repoWithGuard({ limit: 100, minSnapshots: 1 }), { id: 'nightly', repo: 'main', sources: [{ id: 's', kind: 'filesystem', paths: ['/etc'] }] },
+        { snapshots: [snap(1, '2026-01-01T03:00:00Z'), snap(2, '2026-02-01T03:00:00Z')], raw: 150, free_per_forget: 60, locked: 1 }, (host) => {
+            const r = spawnSync('python3', [HELPER, 'nightly'], { env: Object.assign({}, host.env, { HANGAR_PRUNE_LOCK_WAIT: '0' }), encoding: 'utf8' });
+            assert.equal(r.status, 0, r.stderr);
+            const state = JSON.parse(fs.readFileSync(path.join(host.dir, 'state', 'nightly.json'), 'utf8'));
+            assert.equal(state.status, 'ok');
+            assert.equal(state.size_guard.forgotten.length, 1);
         });
 });

@@ -2572,8 +2572,8 @@ def run_size_guard(guard, env, own, repo_id=None):
                     snapshot=short, size=format_size(current), limit=guard["limit"],
                     over=format_size(outcome["remaining"]), pass_number=iterations + 1)
 
-                code, _summary, _errors, _stderr = stream_restic(
-                    guard["forget"] + [snapshot["id"]], env, "size guard forget")
+                code, _summary, _errors, _stderr = forget_with_lock_retry(
+                    guard["forget"] + [snapshot["id"]], env, repo_id)
                 iterations += 1
                 if code != 0:
                     outcome = guard_stop(
