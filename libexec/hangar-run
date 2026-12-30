@@ -59,6 +59,12 @@ LIBVIRT_XML_DIR = os.environ.get("HANGAR_LIBVIRT_XML_DIR", "/var/lib/hangar/libv
 CMD_TIMEOUT = float(os.environ.get("HANGAR_CMD_TIMEOUT", "20"))
 
 # restic exit codes we care about (see docs/CONVENTIONS.md).
+# Steps that change something take as long as the work does. A container gets its own
+# grace period to stop, and a dump reads a whole database. Killing either after 20s
+# would fail the backup of exactly the databases that are large.
+STEP_TIMEOUT = float(os.environ.get("HANGAR_STEP_TIMEOUT", "600"))
+DUMP_TIMEOUT = float(os.environ.get("HANGAR_DUMP_TIMEOUT", "21600"))
+
 EXIT_READ_ERRORS = 3
 EXIT_REPO_MISSING = 10
 EXIT_REPO_LOCKED = 11
@@ -493,15 +499,16 @@ def last_line(text):
     return lines[-1] if lines else ""
 
 
-def step(sid, argv, capture=None, until_off=None):
+def step(sid, argv, capture=None, until_off=None, timeout=None):
     """One pre- or post-backup command.
 
     `capture` names a file that the command's stdout is written to — that is how
     `virsh dumpxml` becomes a file restic can back up without a shell redirect.
     `until_off` is a command that prints the state of a domain: the step is done
-    when that is "shut off".
+    when that is "shut off". `timeout` is for a step that may take longer than a query.
     """
-    st = {"source": sid, "argv": list(argv), "capture": capture}
+    st = {"source": sid, "argv": list(argv), "capture": capture,
+          "timeout": CMD_TIMEOUT if timeout is None else timeout}
     if until_off:
         st["until_off"] = list(until_off)
     return st
@@ -732,8 +739,8 @@ def container_source(src, sid):
 
     flags = restic_flags(src, sid)
 
-    def rt(rest):
-        return step(sid, as_user(user, [runtime] + rest))
+    def rt(rest, timeout=STEP_TIMEOUT):
+        return step(sid, as_user(user, [runtime] + rest), timeout=timeout)
 
     pre, post = [], []
     if mode == "pause":
@@ -747,7 +754,7 @@ def container_source(src, sid):
         # ("pg_dump db | gzip > /backup/db.sql.gz"), writing into one of the
         # volumes being backed up. Nothing is changed outside the container, so
         # there is nothing to undo afterwards.
-        pre = [rt(["exec", c, "sh", "-c", command]) for c in containers]
+        pre = [rt(["exec", c, "sh", "-c", command], DUMP_TIMEOUT) for c in containers]
 
     return {
         "id": sid, "kind": "container", "runtime": runtime, "user": user,
@@ -871,12 +878,12 @@ def libvirt_source(src, sid):
 
     post = []
     if quiesce == "agent":
-        pre.extend(step(sid, virsh_argv(uri, ["domfsfreeze", d])) for d in domains)
-        post = [step(sid, virsh_argv(uri, ["domfsthaw", d])) for d in reversed(domains)]
+        pre.extend(step(sid, virsh_argv(uri, ["domfsfreeze", d]), timeout=STEP_TIMEOUT) for d in domains)
+        post = [step(sid, virsh_argv(uri, ["domfsthaw", d]), timeout=STEP_TIMEOUT) for d in reversed(domains)]
     elif quiesce == "shutdown":
         pre.extend(step(sid, virsh_argv(uri, ["shutdown", d]),
                         until_off=virsh_argv(uri, ["domstate", d])) for d in domains)
-        post = [step(sid, virsh_argv(uri, ["start", d])) for d in reversed(domains)]
+        post = [step(sid, virsh_argv(uri, ["start", d]), timeout=STEP_TIMEOUT) for d in reversed(domains)]
 
     flags = restic_flags(src, sid)
 
@@ -1508,19 +1515,19 @@ def run_step(st, env):
     Steps are argv vectors, never shell strings — every element came from a
     validated name or from a path the runtime itself reported.
     """
-    argv, capture = st["argv"], st.get("capture")
+    argv, capture, timeout = st["argv"], st.get("capture"), st.get("timeout", CMD_TIMEOUT)
     log("info", "running source step", source=st.get("source"), argv=argv, capture=capture)
     try:
         if capture:
             os.makedirs(os.path.dirname(capture), mode=0o750, exist_ok=True)
             with open(capture, "w", encoding="utf-8") as fh:
                 res = subprocess.run(argv, env=env, stdout=fh, stderr=subprocess.PIPE,
-                                     text=True, timeout=CMD_TIMEOUT)
+                                     text=True, timeout=timeout)
         else:
             res = subprocess.run(argv, env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True, timeout=CMD_TIMEOUT)
+                                 stderr=subprocess.PIPE, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return 124, "no answer within %gs" % CMD_TIMEOUT
+        return 124, "not finished within %gs" % timeout
     except FileNotFoundError:
         return 127, "%s: command not found" % argv[0]
     except OSError as e:
