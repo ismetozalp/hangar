@@ -124,6 +124,15 @@ def room_for_new(space, held, live, spare):
     return max(min(space - held, live + spare), 0)
 
 
+def must_count_again(excess, space, full, working):
+    """Whether the server has to start again with a new limit. `excess` is how much more
+    it would still take than it should. That waits for the end of someone's work, but
+    not once the space or the disk is used up."""
+    if full and excess > SMALLEST:
+        return True
+    return not working and abs(excess) > max(space // 100, SMALLEST)
+
+
 def looks_wrong(removed, left, old_removed, old_left, key_removed, lost, kept):
     """Whether what disappeared within a day is more than a retention policy does.
 
@@ -700,10 +709,19 @@ def write_plain(dirfd, name, value):
 def tell(h, p):
     """What the buddy sees on their own screen, served as a file like any other."""
     st = read_state(p["id"])
+    free = h["spaceBytes"] - used_by_all()
+    if p.get("limitBytes"):
+        free = min(free, p["limitBytes"] - used(st))
     with home(h) as fd, folder("serve", p["id"], "info", start=fd) as top:
         write_plain(top, "config", {
-            "v": 2, "used": used(st), "free": max(h["spaceBytes"] - used_by_all(), 0),
+            "v": 2, "used": used(st), "free": max(free, 0), "over": over_limit(p, st),
             "holdDays": h["holdDays"], "lastReceived": st.get("lastReceived")})
+
+
+def disk_spare(h):
+    """How much of the disk may still be given away."""
+    disk = os.statvfs(home_of(h))
+    return max(disk.f_bavail * disk.f_frsize - max(GIB, disk.f_blocks * disk.f_frsize // 50), 0)
 
 
 def size_limit(h):
@@ -715,9 +733,7 @@ def size_limit(h):
     """
     states = [read_state(pid) for pid in known_ids()]
     live, held = sum(s.get("live", 0) for s in states), sum(s.get("held", 0) for s in states)
-    disk = os.statvfs(home_of(h))
-    spare = max(disk.f_bavail * disk.f_frsize - max(GIB, disk.f_blocks * disk.f_frsize // 50), 0)
-    room = room_for_new(h["spaceBytes"], held, live, spare)
+    room = room_for_new(h["spaceBytes"], held, live, disk_spare(h))
     folders = 0
     serve = os.path.join(home_of(h), "serve")
     objects = {os.path.join(serve, pid, "repo", b) for pid in known_ids() for b in BUCKETS}
@@ -731,15 +747,33 @@ def size_limit(h):
     return room + folders + 1
 
 
+def over_limit(p, st):
+    return bool(p.get("limitBytes")) and used(st) > p["limitBytes"]
+
+
+def allow_changes(h, pid, allowed):
+    """Whether the server can store and remove in this section. Reading always works, and
+    so do the locks that a restore needs.
+
+    rest-server knows one size for everybody and no user who may only read, so this
+    is done with the owner of the folders. It works at once, also for a running server.
+    """
+    uid, gid = account() or (0, 0)
+    owner, mode = uid if allowed or not IS_ROOT else 0, 0o755 if allowed else 0o555
+    with home(h) as fd, folder("serve", pid, "repo", start=fd) as repo:
+        for bucket in BUCKETS:
+            with folder(bucket, start=repo) as b:
+                info = os.fstat(b)
+                if (info.st_uid, stat.S_IMODE(info.st_mode)) != (owner, mode):
+                    set_owner(b, owner, gid, mode)
+
+
 def look_through(h, partners, now=None):
     """Review everyone; return those whose files are safe, and who may come in."""
     good, trouble = [], []
     for p in partners:
         try:
-            st = review(h, p, now)
-            limit = p.get("limitBytes")
-            if limit and used(st) > limit:
-                raise Problem("More than the limit for this buddy is stored.")
+            allow_changes(h, p["id"], not over_limit(p, review(h, p, now)))
             good.append(p)
         except (Problem, OSError) as e:
             trouble.append((p["id"], str(e)))
@@ -752,6 +786,7 @@ def look_through(h, partners, now=None):
 
 def put_back(h, p):
     """Undo every removal of the hold period."""
+    allow_changes(h, p["id"], True)
     with state(p["id"]) as st, home(h) as fd:
         gid, count = (account() or (0, 0))[1], 0
         with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as held:
@@ -1350,10 +1385,10 @@ def after_review(h, trouble):
     if sorted(running["blocked"]) != sorted(pid for pid, _ in trouble):
         systemctl("restart", "--no-block", SERVER + ".service")
         return
-    # The server counts what is removed as free, and here it is held. Not in the middle
-    # of someone's work, unless the space is used up.
-    drift = abs(size_limit(h) - running["limit"])
-    if drift > max(h["spaceBytes"] // 100, SMALLEST) and (not busy(h) or used_by_all() > h["spaceBytes"]):
+    # The server counts what is removed as free, and here it is held. And it counts once,
+    # while something else on this machine can fill the disk as well.
+    full = used_by_all() > h["spaceBytes"] or disk_spare(h) == 0
+    if must_count_again(running["limit"] - size_limit(h), h["spaceBytes"], full, busy(h)):
         systemctl("restart", "--no-block", SERVER + ".service")
 
 
@@ -1395,10 +1430,10 @@ def alerts_for(h, p, st, now):
         add("ended", "warning", "Your buddy has ended the pairing. The stored data is still here.")
     elif now - (st.get("lastReceived") or p.get("created") or now) > h["staleDays"] * DAY:
         add("stale", "warning", "No new copy for more than %d days." % h["staleDays"])
-    if p.get("limitBytes") and used(st) > p["limitBytes"]:
-        add("over", "danger", "Over the limit for this buddy, so they are not let in. Raise the limit to let them "
-            "back up, restore or clean up.")
-    elif p["id"] in read_blocked():
+    if over_limit(p, st):
+        add("over", "danger", "Over the limit for this buddy. They can still restore, but not back up or clean up "
+            "until you raise it.")
+    if p["id"] in read_blocked():
         add("blocked", "danger", "Files cannot be put aside, so this buddy is not let in. The journal has the reason.")
     return out
 
@@ -1415,12 +1450,14 @@ def watch():
     now = time.time()
     partners, trouble = good_partners()
     partners = [p for p in partners if not p["paused"]]
-    due = []
+    # Whoever is not let in is looked at every time. Left out, they would seem fine, and
+    # the server would start again to let them in, find the fault, and shut them out.
+    due, blocked = [], read_blocked()
     for p in partners:
         try:
             with home(h) as fd:
                 new = put_aside(p, fd)
-            if new or not 0 <= now - read_state(p["id"]).get("reviewed", 0) < REVIEW_EVERY or busy(h):
+            if new or p["id"] in blocked or not 0 <= now - read_state(p["id"]).get("reviewed", 0) < REVIEW_EVERY or busy(h):
                 due.append(p)
         except (Problem, OSError):
             due.append(p)           # and the review says why
@@ -1875,9 +1912,10 @@ def peer(rid):
         info = json.loads(body.decode("utf-8")) if status == 200 else {}
         numbers = {k: info[k] for k in ("free", "used", "holdDays", "lastReceived")
                    if isinstance(info.get(k), (int, float)) and not isinstance(info[k], bool)}
+        over = info.get("over") is True
     except (ValueError, AttributeError, RecursionError):
-        numbers = {}
-    return dict(numbers, reachable=True)
+        numbers, over = {}, False
+    return dict(numbers, reachable=True, over=over)
 
 
 def leave(rid):

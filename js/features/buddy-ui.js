@@ -121,6 +121,8 @@
             peerSpace(s) {
                 const p = this.peer(s);
                 if (!p || !p.reachable || typeof p.free !== 'number') return '';
+                if (p.over) return Buddy.size(p.used) + ' used there, more than your buddy allows. You can restore, ' +
+                    'but not back up until they raise the limit.';
                 return Buddy.size(p.used) + ' used there, ' + Buddy.size(p.free) + ' free';
             },
 

@@ -63,6 +63,9 @@ class Host {
             { env: this.env, encoding: 'utf8' });
     }
     units() { return fs.readdirSync(this.at('units')).sort(); }
+    systemctl(...args) { return spawnSync('systemctl', args, { env: this.env }).status; }
+    // Every systemctl the helper has run, as lists of words.
+    calls() { return fs.readFileSync(this.at('fake/calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)); }
     stop() {
         for (const u of fs.readdirSync(this.at('fake')).filter((f) => f.endsWith('.socket.pid') || f.endsWith('.service.pid')).sort())
             spawnSync('systemctl', ['stop', u.replace(/\.pid$/, '')], { env: this.env });

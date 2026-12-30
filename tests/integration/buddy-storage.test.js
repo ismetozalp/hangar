@@ -135,7 +135,7 @@ print(m["size_limit"](h))`));
         assert.ok(limit({ anna: { live: 0, held: 1 << 30 }, ben: none }, 100 << 20) > 0);
     }));
 
-test('a limit for one buddy is optional, and shuts out only that one', { skip }, () => hosts(async (k, s) => {
+test('over a limit of their own a buddy can restore and nothing else, and the others go on', { skip }, () => hosts(async (k, s) => {
     const a = pair(k, s, { name: 'Anna' });
     addRepo(s, a.repo);
     restic(s, a.repo, ['init']);
@@ -143,11 +143,26 @@ test('a limit for one buddy is optional, and shuts out only that one', { skip },
     assert.equal(restic(s, a.repo, ['backup', s.at('src')]).status, 0);
     const b = pair(k, s, { name: 'Ben' });
     addRepo(s, b.repo);
-    const reach = () => [a, b].map((x) => s.buddy(['peer', x.repo.id]).reachable);
-    assert.deepEqual(reach(), [true, true]);
+    const body = Buffer.from('new');
+    const name = crypto.createHash('sha256').update(body).digest('hex');
+    const upload = async (x) => { const c = await request(s, x.repo, 'POST', x.repo.url + 'data/' + name, body);
+        return c === 200 && request(s, x.repo, 'DELETE', x.repo.url + 'data/' + name); };
+    const over = () => [a, b].map((x) => s.buddy(['peer', x.repo.id])).map((p) => [p.reachable, p.over, p.free > 0]);
+    assert.deepEqual([await upload(a), await upload(b)], [200, 200]);
     k.buddy(['update', a.id], { limitBytes: 100 << 20 });
-    assert.deepEqual(reach(), [false, true]);
+    assert.deepEqual(over(), [[true, true, false], [true, false, true]]);
     assert.deepEqual(k.buddy(['status']).partners[0].alerts.map((x) => x.code), ['over']);
+    assert.deepEqual([await upload(a), await upload(b)], [false, 200]);
+    const [snap] = snapshots(s, a.repo);
+    assert.notEqual(await request(s, a.repo, 'DELETE', a.repo.url + 'snapshots/' + snap.id), 200);
+    const r = restic(s, a.repo, ['restore', 'latest', '--target', s.at('out')]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(fs.readFileSync(path.join(s.at('out'), s.at('src/big'))).equals(fs.readFileSync(s.at('src/big'))));
+    // Nobody is shut out, so nothing has to start again either.
+    const restarts = () => k.calls().filter((c) => c[0] === 'restart').length;
+    const before = restarts();
+    k.buddy(['watch']); k.buddy(['watch']);
+    assert.equal(restarts(), before);
     k.buddy(['update', a.id], { limitBytes: null });
     assert.deepEqual([over()[0], await upload(a)], [[true, false, true], 200]);
 }));

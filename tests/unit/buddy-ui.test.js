@@ -75,6 +75,8 @@ test('the screen shows both directions, counts warnings, and a buddy who is away
     assert.equal(c.peerBadge(SEND).text, 'Reachable');
     assert.equal(c.peerFull(SEND), true);
     assert.equal(c.peerSpace(SEND), '900 MB used there, 10 MB free');
+    c.peers = { 'buddy-attic': { reachable: true, free: 0, used: 9e8, over: true } };
+    assert.match(c.peerSpace(SEND), /You can restore, but not back up/);
     assert.equal(Ui.ago(null), 'never');
     assert.deepEqual([c.part(5e8), c.free()], [50, 7.5e8]);
     c.status = Object.assign({}, STATUS, { host: null });
