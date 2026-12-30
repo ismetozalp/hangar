@@ -954,7 +954,7 @@ test('a retention failure that is not a lock is not retried', async () => {
     await withStubHost(job, { restic: RESTIC_STUB_FORGET_BROKEN }, async (host) => {
         host.env.HANGAR_PRUNE_LOCK_WAIT = '0';
         const res = runStub(host, job.id);
-        assert.equal(res.code, 3, 'the documented exit for a failed prune');
+        assert.equal(res.code, 6, 'the documented exit for a failed prune');
         const forgets = host.commands().filter((c) => / forget /.test(c + ' '));
         assert.equal(forgets.length, 1, 'tried once, reported, stopped');
         assert.equal(host.state().status, 'prune-failed');
@@ -1259,11 +1259,11 @@ ${SUMMARY}
 exit 0
 `;
     await withStubHost(RETENTION_JOB, { restic: stub }, async (host) => {
-        assert.equal(runToEnd(host).status, 3);
+        assert.equal(runToEnd(host).status, 6);
         const good = host.state().last_complete;
         assert.equal(good.snapshot, 'new');
         fs.writeFileSync(path.join(host.dir, 'unreadable'), '');
-        assert.equal(runToEnd(host).status, 3);
+        assert.equal(runToEnd(host).status, 6);
         assert.equal(host.state().status, 'prune-failed');
         assert.deepEqual(host.state().last_complete, good);
     });

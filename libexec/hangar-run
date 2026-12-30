@@ -13,7 +13,8 @@
 #   0  success, or success with unreadable files (restic's exit 3) — see NOTE below
 #   1  configuration error
 #   2  backup failed
-#   3  retention/prune failed after a successful backup. Not restic's 3: the unit fails
+#   6  retention/prune failed after a successful backup. It was 3 once, and units that an
+#      earlier version wrote call a 3 a success, so it stayed unseen
 #   4  a hook failed
 # 130  the run was stopped by a signal
 #
@@ -2514,7 +2515,7 @@ def run_job(argv, run):
             run["post"] = True
             write_state(job_id, record)
             run_hook("post", hooks.get("post"), hook_env)
-            die(3, "retention/prune failed after a successful backup", exit_code=fcode)
+            die(6, "retention/prune failed after a successful backup", exit_code=fcode)
 
     # After the retention forget, deliberately: retention is the policy the user
     # asked for, and the guard only exists to catch what that policy did not keep
