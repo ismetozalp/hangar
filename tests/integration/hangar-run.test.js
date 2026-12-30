@@ -111,6 +111,40 @@ test('password file falls back to the on-disk key when no credential is present'
     });
 });
 
+// What follows the host and the mark of the job.
+function policyOf(forget) {
+    const at = forget.indexOf('--prune') + 1;
+    assert.deepEqual(forget.slice(at, at + 3).concat(forget[at + 3].replace(/=.*/, '=')),
+        ['--host', os.hostname(), '--tag', Retention.JOB_TAG]);
+    return forget.slice(at + 4);
+}
+
+test('a snapshot carries the mark of its job, and only those with it are thinned', () => {
+    // The id is the name of the file, like for a repository.
+    withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
+        fs.writeFileSync(path.join(dir, 'jobs', 'nightly.json'), JSON.stringify({ ...SIMPLE_JOB, id: 'other' }));
+        const p = plan(dir, 'nightly');
+        for (const argv of [p.backup, p.forget]) {
+            assert.equal(argv[argv.indexOf('--tag') + 1], Retention.jobTag('nightly'));
+            assert.equal(argv[argv.indexOf('--host') + 1], os.hostname());
+        }
+    });
+});
+
+test('a printed plan does not show the password in the URL of a REST server', () => {
+    const urls = { 'https://me:s3cret@rest.example:8000/r@1/': 'rest:https://***@rest.example:8000/r@1/',
+        'https://me:s3cret/x@rest.example/': 'rest:https://***@rest.example/',
+        'https://rest.example:8000/a@b/': 'rest:https://rest.example:8000/a@b/' };
+    for (const [url, shown] of Object.entries(urls)) {
+        const repo = { id: 'main', kind: 'rest', url, sizeLimit: '1 GB' };
+        withConfig([repo], [SIMPLE_JOB], (dir) => {
+            const p = plan(dir, 'nightly');
+            assert.doesNotMatch(JSON.stringify(p), /s3cret/);
+            for (const argv of [p.backup, p.forget, p.unmarked.select, p.guard.stats]) assert.equal(argv[2], shown);
+        });
+    }
+});
+
 test('forget command carries the retention policy and --prune', () => {
     withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
         const p = plan(dir, 'nightly');
@@ -1276,6 +1310,18 @@ test('the repository in the record does not depend on its login', async () => {
         });
     }
     assert.equal(new Set(seen).size, 1);
+});
+
+test('an @ in the path of a URL does not make two repositories one', () => {
+    const script = `import json, runpy, sys
+identity = runpy.run_path(sys.argv[1])["repository_identity"]
+print(json.dumps([identity("main", u) for u in json.loads(sys.argv[2])]))`;
+    const ids = (urls) => JSON.parse(execFileSync('python3', ['-c', script, HELPER, JSON.stringify(urls)], { encoding: 'utf8' }));
+    const different = ids(['rest:https://a.example/x@1/', 'rest:https://b.example/x@1/', 'rest:https://b.example/y@1/',
+        'rest:https://[fd00::1]:8000/x@1/', 'rest:https://[fd00::2]:8000/x@1/', 'rest:https://b.example:8000/x@1/', 'rest:https://1/']);
+    assert.equal(new Set(different).size, different.length);
+    const same = ids(['rest:https://b.example:8000/x@1/', 'rest:https://me@b.example:8000/x@1/', 'rest:https://me:p@ss@b.example:8000/x@1/']);
+    assert.equal(new Set(same).size, 1);
 });
 
 test('a prune whose restic was stopped ends the run as stopped', async () => {

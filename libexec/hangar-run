@@ -320,6 +320,13 @@ def _join_two(scheme, name, prefix):
     return "%s:%s%s" % (scheme, name, "" if prefix == "" else ":" + prefix)
 
 
+# The login of a URL ends at the last @ before the path. An @ further on is part of the
+# path and says which repository it is, unless what looks like a port is no number: then
+# a password with a slash was not escaped. restic refuses that URL, but it still must
+# not be shown or hashed.
+LOGIN_RE = re.compile(r"://(?:[^/?#]*@|[^/?#:@\[]*:[^/?#@]*[^0-9/?#@][^/?#@]*[/?#].*@)")
+
+
 def repo_url(repo):
     """Mirror of HangarRepos.buildUrl in js/core/repos.js.
 
@@ -1484,6 +1491,17 @@ def build_plan(job, repo):
     return plan
 
 
+def without_passwords(plan):
+    """The plan with the login taken out of the URL in every restic command."""
+    def shown(value):
+        if isinstance(value, dict):
+            return {key: shown(v) for key, v in value.items()}
+        if isinstance(value, list) and value[:2] == ["restic", "-r"]:
+            return value[:2] + [LOGIN_RE.sub("://***@", value[2])] + value[3:]
+        return value
+    return {key: shown(value) for key, value in plan.items()}
+
+
 class SourceFailed(Exception):
     """A step that prepares a source, such as stopping a container, failed."""
 
@@ -2191,7 +2209,7 @@ def repository_identity(repo_id, url):
     The login is removed before hashing: the state file is readable by everyone,
     and a hash of a weak password can be guessed.
     """
-    url = re.sub(r"://.*@", "://", url)
+    url = LOGIN_RE.sub("://", url)
     return "%s:%s" % (repo_id, hashlib.sha256(url.encode("utf-8")).hexdigest())
 
 
@@ -2292,7 +2310,7 @@ def run_job(argv, run):
         # helper and js/core/* agree on how a job becomes a restic command line.
         # The names of the credentials, never their values: a plan gets pasted into
         # bug reports.
-        shown = dict(plan, env={name: "***" for name in plan["env"]})
+        shown = without_passwords(dict(plan, env={name: "***" for name in plan["env"]}))
         json.dump(shown, sys.stdout, sort_keys=True, indent=2)
         sys.stdout.write("\n")
         return 0
