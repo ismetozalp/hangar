@@ -1560,6 +1560,8 @@ test('lastResultLabel warns about another machine of the same name', () => {
     assert.deepEqual(lastResultLabel({ status: 'ok', same_name: 'debian' }),
         { tone: 'partial', text: 'Backed up, but another machine has the same name' });
     assert.equal(lastResultLabel({ status: 'ok' }).tone, 'ok');
+    assert.deepEqual(lastResultLabel({ status: 'size-limit-exceeded', same_name: 'debian' }),
+        { tone: 'partial', text: 'Backed up, but still over the size limit. Another machine has the same name' });
 });
 
 test('lastResultLabel survives a state object built by a hostile writer', () => {

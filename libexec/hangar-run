@@ -1084,6 +1084,9 @@ JOB_TAG = "hangar-job="
 # Two machines can have the same host name, and only this tells their snapshots apart.
 MACHINE_TAG = "hangar-machine="
 MACHINE_ID_FILE = os.environ.get("HANGAR_MACHINE_ID_FILE", "/etc/machine-id")
+# How long the last snapshot of the other one is a reason to warn. Longer than a month, so
+# that a monthly job counts, and not forever, because the user may have renamed a machine.
+TWIN_DAYS = 35
 
 
 def this_host():
@@ -1135,12 +1138,36 @@ def is_marked(snapshot, own):
     return snapshot.get("hostname") == own["host"] and own["tag"] in (snapshot.get("tags") or [])
 
 
-def is_from_twin(snapshot, own, since):
-    """Whether another machine of the same name stored this for a job of the same id,
-    after this job last ran. A machine that was set up again has only older ones."""
-    made = snapshot_time_ms(snapshot)
-    return is_marked(snapshot, own) and made is not None and made > since * 1000 and \
-        any(str(t).startswith(MACHINE_TAG) and t != own["machine"] for t in snapshot["tags"])
+def machine_memory(previous, own, repository, started):
+    """What this job knows about another machine of the same name, for its state file.
+
+    `since` is when this machine, under this name and id, first ran the job into this
+    repository. What another id stored before that is from this machine's own past: it was
+    set up again, or got a new id. `twin` is when the other one was last seen.
+    """
+    known = previous.get("machine")
+    same = {"tag": own["machine"], "host": own["host"], "repository": repository}
+    if isinstance(known, dict) and is_number(known.get("since")) and \
+            all(known.get(key) == value for key, value in same.items()):
+        return dict(same, since=known["since"], twin=known["twin"] if is_number(known.get("twin")) else None)
+    return dict(same, since=started, twin=None)
+
+
+def look_for_twin(memory, snapshots, own, started):
+    """Update `memory` from the list of snapshots; return whether there is a reason to warn.
+
+    Remembered, because the retention of this very job may remove the evidence.
+    """
+    if not own["machine"]:
+        return False
+    for snapshot in snapshots or []:
+        made = snapshot_time_ms(snapshot)
+        if made is None or made <= memory["since"] * 1000 or not is_marked(snapshot, own):
+            continue
+        if any(str(t).startswith(MACHINE_TAG) and t != own["machine"] for t in snapshot["tags"]):
+            # Not later than now, or a wrong clock over there would keep the warning alive.
+            memory["twin"] = max(memory["twin"] or 0, min(made / 1000, started))
+    return memory["twin"] is not None and memory["twin"] > started - TWIN_DAYS * 86400
 
 
 def is_unmarked_own(snapshot, own):
@@ -2722,8 +2749,10 @@ def run_job(argv, run):
     run["job"] = job_id
     previous = read_previous(os.path.join(STATE_DIR, "%s.json" % job_id))
     last_complete = previous.get("last_complete")
+    memory = machine_memory(previous, plan["own"], repository, started)
+    # In the record of a failed run too, or that run would make the next one forget.
     run["failure"] = {"job": job_id, "started": started, "repository": repository,
-                      "last_complete": last_complete}
+                      "last_complete": last_complete, "machine": memory}
     hooks = job.get("hooks") or {}
 
     # Installed here rather than at import: --print-plan must stay a pure dry run,
@@ -2784,7 +2813,7 @@ def run_job(argv, run):
 
     record = {
         "job": job_id, "status": status, "kind": kind, "repository": repository,
-        "last_complete": last_complete,
+        "last_complete": last_complete, "machine": memory,
         "started": started, "finished": time.time(), "exit_code": code,
         "snapshot": (summary or {}).get("snapshot_id"),
         "files_new": (summary or {}).get("files_new"),
@@ -2799,8 +2828,8 @@ def run_job(argv, run):
 
     if plan["forget"]:
         snapshots = list_snapshots(plan["unmarked"], env)
-        since, own = previous.get("started"), plan["own"]
-        if own["machine"] and is_number(since) and any(is_from_twin(s, own, since) for s in snapshots or []):
+        own = plan["own"]
+        if look_for_twin(memory, snapshots, own, started):
             record["same_name"] = own["host"]
             log("warning", "another machine with the same host name has a job with the same id in this "
                 "repository, so each removes snapshots of the other", host=own["host"], job=job_id)

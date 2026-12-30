@@ -1002,6 +1002,14 @@
     };
 
     function lastResultLabel(state) {
+        const label = resultLabel(state);
+        // Added to any other problem, so that none of them hides it.
+        if (isObj(state) && state.same_name && str(state.status) !== 'ok')
+            label.text += '. Another machine has the same name';
+        return label;
+    }
+
+    function resultLabel(state) {
         if (!isObj(state)) return { tone: 'idle', text: 'Never run' };
         switch (str(state.status)) {
         case 'ok':

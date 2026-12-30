@@ -147,7 +147,7 @@ test('two machines of one name are told apart, and a machine that was set up aga
     // The first is still there after all.
     assert.equal(on('a'), os.hostname());
     assert.equal(on('b'), os.hostname());
-    assert.equal(on('b'), undefined, 'nothing new from the other');
+    assert.equal(on('b'), os.hostname(), 'nothing new from the other, but the problem is still there');
     const tags = JSON.parse(r.restic('snapshots', '--json')).map((s) => s.tags.find((t) => t.startsWith('hangar-machine=')));
     assert.equal(new Set(tags).size, 2);
     assert.ok(tags.every((t) => /^hangar-machine=[0-9a-f]{12}$/.test(t)));
@@ -156,4 +156,37 @@ test('two machines of one name are told apart, and a machine that was set up aga
     Object.assign(r.env, { HANGAR_MACHINE_ID_FILE: r.at('id-c') });
     const plan = JSON.parse(spawnSync(HELPER, ['nightly', '--print-plan'], { env: r.env, encoding: 'utf8' }).stdout);
     assert.ok(!plan.backup.some((a) => a.startsWith('hangar-machine=')));
+}));
+
+test('the warning outlives a failed run and the evidence, and ends when the other one is gone', { skip }, () => shared((r) => {
+    r.restic('init');
+    r.job('nightly');       // keeps one snapshot, so each run removes that of the other
+    const file = (memory) => r.at('state-' + memory, 'nightly.json');
+    const state = (memory) => JSON.parse(fs.readFileSync(file(memory), 'utf8'));
+    const on = (machine, memory = machine) => {
+        fs.writeFileSync(r.at('id-' + machine), machine.repeat(32) + '\n');
+        Object.assign(r.env, { HANGAR_MACHINE_ID_FILE: r.at('id-' + machine), HANGAR_STATE_DIR: r.at('state-' + memory) });
+        spawnSync(HELPER, ['nightly'], { env: r.env, encoding: 'utf8' });
+        return [state(memory).status, !!state(memory).same_name];
+    };
+    // A new id with the memory of the old one: its own last snapshot is not another machine's.
+    assert.deepEqual([on('c', 'a'), on('a')], [['ok', false], ['ok', false]]);
+
+    on('b');
+    fs.renameSync(r.at('repo'), r.at('away'));
+    assert.deepEqual(on('a'), ['failed', false]);
+    fs.renameSync(r.at('away'), r.at('repo'));
+    assert.deepEqual(on('a'), ['ok', true], 'a failed run in between hid the other machine');
+    assert.deepEqual([on('a'), on('a')], [['ok', true], ['ok', true]], 'its snapshot is gone by now');
+
+    const later = state('a');
+    later.machine.twin -= 36 * 86400;
+    fs.writeFileSync(file('a'), JSON.stringify(later));
+    assert.deepEqual(on('a'), ['ok', false], 'not seen for more than a month');
+
+    // Renamed, as the warning advises: it must not go on under the new name.
+    on('b');
+    assert.deepEqual(on('a'), ['ok', true]);
+    r.env.RESTIC_HOST = 'renamed';
+    assert.deepEqual(on('a'), ['ok', false]);
 }));
