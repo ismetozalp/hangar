@@ -1435,8 +1435,18 @@ test('a server that answers with an error leaves the check due, but not for ever
 test('damaged data is reported at once, whatever else the server says', async () => {
     const failed = [5, 'check-failed', true];
     for (const text of ['ciphertext verification failed\n503 Service Unavailable\n', 'hash mismatch\ndial tcp: i/o timeout\n',
-        'Fatal: repository contains errors\n'])
+        'Fatal: repository contains errors\n',
+        // As restic 0.19 prints it: a request that was repeated, and a file that is gone.
+        '{"message_type":"error","message":"Load(<data/9d>, 1, 0) returned error, retrying after 1s: unexpected HTTP response (503): 503 Service Unavailable"}\n' +
+        '{"message_type":"error","message":"pack 9de9: does not exist\\n"}\n',
+        'retrying after 1s: dial tcp: connection refused\nFatal: repository contains errors\n'])
         assert.deepEqual(await checks([text]), [failed], text);
+});
+
+test('a problem that was found stands until a check succeeds', async () => {
+    const failed = [5, 'check-failed', true];
+    assert.deepEqual(await checks(['hash mismatch', '503 Service Unavailable', 'dial tcp: connection refused', '']),
+        [failed, failed, failed, [0, 'ok', true]]);
 });
 
 test('a job can have the name of the file a check is recorded in', async () => {

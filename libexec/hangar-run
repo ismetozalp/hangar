@@ -2245,9 +2245,11 @@ SERVER_ERROR_RE = re.compile(
     r"(\b429 too many requests|\b50[0234] (internal server error|bad gateway|service unavailable|"
     r"gateway time-?out)|deadline exceeded|client\.timeout|request timeout|slow ?down|"
     r"reduce your request rate)", re.IGNORECASE)
-# What restic says about data that did arrive and is wrong. It outweighs everything else.
+# What restic says about data that is wrong or missing. It outweighs everything else.
+# Not "repository contains errors": that follows every failed check, whatever the reason.
 DAMAGE_RE = re.compile(
-    r"(ciphertext verification failed|does not match|hash mismatch|invalid data)", re.IGNORECASE)
+    r"(ciphertext verification failed|does not match|hash mismatch|invalid data|does not exist|"
+    r"unexpected file size|file is too short|not found in|no such file|input/output error)", re.IGNORECASE)
 # A server with a failing disk answers with an error for the same file every time. So
 # only this many checks in a row may end like that before it counts as a problem.
 CHECK_POSTPONE_MAX = 2
@@ -2318,6 +2320,8 @@ def restore_sample(argv, env):
 
 def check_postponed(code, stderr):
     """Why a check that failed says nothing about the data, or None if it does."""
+    # A request that restic repeats may have worked the next time, and explains nothing.
+    stderr = "\n".join(line for line in stderr.splitlines() if "retrying after" not in line)
     if code == 0 or DAMAGE_RE.search(stderr):
         return None
     kind = classify_run(code, stderr)
@@ -2341,7 +2345,8 @@ def run_regular_check(plan, env, repo_id, snapshot):
     """Check the repository when it is due; return the record, or None.
 
     A repository that cannot be reached or is locked says nothing about the data,
-    so the check stays due and the next run tries again.
+    so the check stays due and the next run tries again. A problem that was found
+    before stands until a check succeeds.
     """
     if not plan:
         return None
@@ -2354,6 +2359,8 @@ def run_regular_check(plan, env, repo_id, snapshot):
 
     server_errors = last.get("server_errors")
     server_errors = server_errors if isinstance(server_errors, int) else 0
+
+    known_problem = last if last.get("ok") is False else None
 
     def stays_due(why):
         if why == "SERVER_ERROR":
@@ -2368,7 +2375,7 @@ def run_regular_check(plan, env, repo_id, snapshot):
         raise Interrupted(None)
     why = check_postponed(code, stderr)
     if why and stays_due(why):
-        return None
+        return known_problem
     record = {"at": time.time(), "ok": code == 0}
     if code != 0:
         record["error"] = "restic check found a problem (exit %d)" % code
@@ -2380,7 +2387,7 @@ def run_regular_check(plan, env, repo_id, snapshot):
                 raise Interrupted(None)
             why = check_postponed(code, stderr)
             if why and stays_due(why):
-                return None
+                return known_problem
             if code != 0 or count != sample[1]:
                 record.update(ok=False, error="restoring a sample file failed")
                 log("error", "restoring a sample file failed", file=sample[0],
@@ -2823,7 +2830,7 @@ def run_job(argv, run):
             snapshot=record.get("snapshot"))
     if record["status"] == "check-failed":
         die(5, "the regular check after a successful backup found a problem",
-            error=check["error"], snapshot=record.get("snapshot"))
+            error=check.get("error"), snapshot=record.get("snapshot"))
     log("info", "backup complete", status=record["status"], snapshot=record.get("snapshot"))
     return 0
 
