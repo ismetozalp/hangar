@@ -255,6 +255,18 @@ test('the rescue image takes the certificate file of the repository with it, onc
     assert.deepEqual(c.config().extraCopyAsIs, ['/etc/hangar/repos/off.pem']);
 });
 
+test('the rescue image takes the key file of a service account with it', async () => {
+    const gs = { id: 'gcs', kind: 'gs', bucket: 'b', credentials: { GOOGLE_APPLICATION_CREDENTIALS: '/etc/hangar/repos/gcs.json' } };
+    const c = RecoveryUi.hangarRecoveryUi();
+    await withRepo(gs, () => recording(async () => {
+        globalThis.cockpit.file = () => ({});
+        await c.loadRepos();
+    }));
+    c.form.repoId = 'gcs';
+    c.form.repoUrl = Repos.buildUrl(gs);
+    assert.deepEqual(c.config().extraCopyAsIs, ['/etc/hangar/repos/gcs.json']);
+});
+
 test('a failed check is red on both screens although the snapshot was written', () => {
     assert.equal(JobsUi.lastResultLabel({ status: 'check-failed' }).tone, 'failed');
     const row = Overview.summarizeJob({}, { status: 'check-failed', kind: 'OK' }, null);

@@ -962,12 +962,13 @@
                 const cfg = drFormToConfig(this.form);
                 const environ = this.environ();
                 if (environ) cfg.envFile = Secrets.envPath(cfg.repoId);
-                // The credentials name the certificate file, so the rescue system
-                // needs the file as well.
-                const ca = (environ || []).filter(function (e) { return /^RESTIC_CACERT=\//.test(e); })[0];
-                const caFile = ca ? ca.slice('RESTIC_CACERT='.length) : '';
-                const extra = cfg.extraCopyAsIs || [];
-                if (caFile && extra.indexOf(caFile) < 0) cfg.extraCopyAsIs = extra.concat([caFile]);
+                // Credentials can name a file: a certificate, or the key of a service
+                // account. The rescue system needs that file as well.
+                (environ || []).forEach(function (e) {
+                    const m = /^(?:RESTIC_CACERT|GOOGLE_APPLICATION_CREDENTIALS)=(\/.*)$/.exec(e);
+                    const extra = cfg.extraCopyAsIs || [];
+                    if (m && extra.indexOf(m[1]) < 0) cfg.extraCopyAsIs = extra.concat([m[1]]);
+                });
                 return cfg;
             },
 
