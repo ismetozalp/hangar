@@ -623,6 +623,14 @@
 
     // ---- the screen component ----------------------------------------------
 
+    const BROKEN_TITLE = 'Some repository definitions could not be read.';
+
+    // Where a repository is and how to sign in to it: everything restic is told about it.
+    // A new label or size limit is no reason to throw away what the user is looking at.
+    function access(repo) {
+        return repo ? JSON.stringify([Repos.buildUrl(repo), Repos.spawnEnv(repo)]) : '';
+    }
+
     function hangarLogbookUi() {
         return {
             // What to tell the user when there is nothing to browse, and which
@@ -703,7 +711,7 @@
                     // A FUSE mount outlives the page by design, so leaving without
                     // dropping it would strand it until the idle timer fires.
                     root.addEventListener('pagehide', () => { this.releaseMount(); });
-                    root.addEventListener('hangar:repos-changed', () => { this.reposChanged(); });
+                    root.addEventListener('hangar:repos-changed', () => { this.loadRepos(); });
                 }
                 await this.loadRepos();
             },
@@ -900,6 +908,8 @@
                 return this.loadRepos();
             },
 
+            // Also when a repository was added, edited or removed on another screen.
+            // Without that the Logbook went on saying "No repositories yet" until a reload.
             async loadRepos() {
                 this.beginBusy('Looking for repositories…');
                 try {
@@ -920,27 +930,32 @@
                         }
                     }
                     this.repos = repos;
+                    const now = repos.filter((r) => r.id === this.repoId)[0];
+                    if (now) {
+                        const moved = access(now) !== access(this.repo);
+                        // What is on the screen came from the old place.
+                        if (moved) {
+                            await this.releaseMount();
+                            await this.selectRepo(now.id);
+                        } else this.repo = now;
+                    } else if (this.repoId ? ids.indexOf(this.repoId) < 0 : repos.length) {
+                        // One that is still there but cannot be read stays selected.
+                        await this.selectRepo(repos.length ? repos[0].id : '');
+                    }
                     // After selectRepo, which resets the status area: the warning
                     // is about this listing, not about the repository it picked.
-                    if (repos.length && !this.repoId) await this.selectRepo(repos[0].id);
                     if (broken.length) {
                         this.unreadable = broken;
-                        this.unreadableTitle = 'Some repository definitions could not be read.';
+                        this.unreadableTitle = BROKEN_TITLE;
+                    } else if (this.unreadableTitle === BROKEN_TITLE) {
+                        this.unreadable = [];
+                        this.unreadableTitle = '';
                     }
                 } catch (e) {
                     this.handleError(e);
                 } finally {
                     this.endBusy();
                 }
-            },
-
-            // A repository was added, edited or removed on another screen. Without this
-            // the Logbook went on saying "No repositories yet" until a reload.
-            async reposChanged() {
-                await this.loadRepos();
-                const now = this.repos.filter((r) => r.id === this.repoId)[0];
-                if (now) this.repo = now;
-                else if (this.repoId) await this.selectRepo(this.repos.length ? this.repos[0].id : '');
             },
 
             async selectRepo(id) {

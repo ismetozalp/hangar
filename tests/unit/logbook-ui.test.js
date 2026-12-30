@@ -1982,13 +1982,48 @@ test('a repository added elsewhere appears without a reload, and a removed one g
         await c.loadRepos();
         assert.equal(c.repoId, '');
         ids = ['a', 'b'];
-        await c.reposChanged();
+        await c.loadRepos();
         assert.equal(c.repoId, 'a');
         ids = ['b'];
-        await c.reposChanged();
+        await c.loadRepos();
         assert.equal(c.repo.path, '/srv/b');
         ids = [];
-        await c.reposChanged();
+        await c.loadRepos();
         assert.equal(c.repo, null);
+    } finally { Object.assign(Config, saved); }
+});
+
+test('an edited repository is read again only when it moved, and an unreadable one stays selected', async () => {
+    const saved = { listRepos: Config.listRepos, readRepo: Config.readRepo };
+    let b = { kind: 'local', path: '/old' };
+    Config.listRepos = async () => ['a', 'b'];
+    Config.readRepo = async (id) => {
+        if (id === 'a') return { id, kind: 'local', path: '/srv/a' };
+        if (!b) throw new Error('not JSON');
+        return Object.assign({ id }, b);
+    };
+    const c = UI.hangarLogbookUi();
+    const read = [];
+    let released = 0;
+    c.loadSnapshots = async () => { read.push(c.repo.path); };
+    c.releaseMount = async () => { released++; };
+    try {
+        await c.loadRepos();
+        await c.selectRepo('b');
+        read.length = released = 0;
+        b = { kind: 'local', path: '/old', label: 'NAS' };
+        await c.loadRepos();
+        assert.deepEqual([read, released, c.repo.label], [[], 0, 'NAS'], 'a label moves nothing');
+        b = { kind: 'local', path: '/new' };
+        await c.loadRepos();
+        assert.deepEqual([read, released], [['/new'], 1]);
+        b = null;
+        await c.loadRepos();
+        assert.equal(c.repoId, 'b');
+        assert.equal(c.repo.path, '/new');
+        assert.match(c.unreadable.join(), /b\.json — not JSON/);
+        b = { kind: 'local', path: '/new' };
+        await c.loadRepos();
+        assert.deepEqual([c.unreadable, c.unreadableTitle, read], [[], '', ['/new']]);
     } finally { Object.assign(Config, saved); }
 });
