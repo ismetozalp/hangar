@@ -524,7 +524,7 @@ handling is isolated in one module so TPM-bound storage can replace it later.
 ## Testing
 
 ```sh
-npm install          # only for the Playwright-based UI tests
+npm ci               # only for the Playwright-based UI tests
 make test            # unit tests with a coverage report and its floors
 npm run test:unit    # the same tests, no coverage, for a fast inner loop
 make coverage        # writes COVERAGE.html and coverage/lcov.info
