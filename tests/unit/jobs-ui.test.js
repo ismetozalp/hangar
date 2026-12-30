@@ -256,6 +256,11 @@ test('a post hook alone is emitted alone', () => {
     f.preHook = '';
     f.postHook = 'systemctl start app';
     assert.deepEqual(formStateToJob(f).hooks, { post: 'systemctl start app' });
+    f.alwaysHook = ' systemctl start app ';
+    f.postHook = '';
+    const job = formStateToJob(f);
+    assert.deepEqual(job.hooks, { always: 'systemctl start app' });
+    assert.equal(jobToFormState(job).alwaysHook, 'systemctl start app');
 });
 
 test('source kinds this screen cannot edit are carried through, not dropped', () => {
@@ -2366,6 +2371,7 @@ test('a job the browser cannot back up correctly is handed to its unit instead',
     // The commands of a job run in hangar-run only, and so do several exclude files.
     assert.equal(runsInBrowser(plainJob({ hooks: { pre: 'pg_dumpall > /srv/dump.sql' } })), false);
     assert.equal(runsInBrowser(plainJob({ hooks: { post: 'rm /srv/dump.sql' } })), false);
+    assert.equal(runsInBrowser(plainJob({ hooks: { always: 'systemctl start app' } })), false);
     assert.equal(runsInBrowser(sampleJob()), false);
     assert.equal(runsInBrowser({ sources: [{ paths: ['/etc'], excludeFile: ['/a', '/b'] }] }), false);
     assert.equal(runsInBrowser({ sources: [{ kind: 'container', volumes: ['a'] }] }), false);

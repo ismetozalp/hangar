@@ -595,7 +595,7 @@
                         </div>
                     </div>
 
-                    <div class="mb-0">
+                    <div class="mb-3">
                         <label class="form-label" for="hangar-job-post">After the backup</label>
                         <input id="hangar-job-post" class="form-control hangar-mono" x-model="form.postHook"
                                autocomplete="off" spellcheck="false"
@@ -603,10 +603,28 @@
                                aria-describedby="hangar-job-post-help">
                         <div id="hangar-job-post-help" class="form-text">
                             <span x-show="!invalid('postHook')">
-                                Optional shell command. Runs whether or not files were unreadable.
+                                Optional shell command. Runs when a snapshot was written, whether or
+                                not files were unreadable, and not when the backup failed.
                             </span>
                             <span class="text-danger" x-show="invalid('postHook')"
                                   x-text="messageFor('postHook')"></span>
+                        </div>
+                    </div>
+
+                    <div class="mb-0">
+                        <label class="form-label" for="hangar-job-always">At the end, in any case</label>
+                        <input id="hangar-job-always" class="form-control hangar-mono" x-model="form.alwaysHook"
+                               autocomplete="off" spellcheck="false"
+                               :aria-invalid="invalid('alwaysHook')"
+                               aria-describedby="hangar-job-always-help"
+                               placeholder="systemctl start app">
+                        <div id="hangar-job-always-help" class="form-text">
+                            <span x-show="!invalid('alwaysHook')">
+                                Optional shell command. Also runs when the backup failed or was stopped, so
+                                this is the place to start again what the first command has stopped.
+                            </span>
+                            <span class="text-danger" x-show="invalid('alwaysHook')"
+                                  x-text="messageFor('alwaysHook')"></span>
                         </div>
                     </div>
 
