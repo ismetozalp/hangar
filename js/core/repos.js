@@ -65,7 +65,8 @@
         s3: { accessKeyId: 'AWS_ACCESS_KEY_ID', secretAccessKey: 'AWS_SECRET_ACCESS_KEY' },
         b2: { accountId: 'B2_ACCOUNT_ID', accountKey: 'B2_ACCOUNT_KEY' },
         azure: { accountName: 'AZURE_ACCOUNT_NAME', accountKey: 'AZURE_ACCOUNT_KEY' },
-        gs: { projectId: 'GOOGLE_PROJECT_ID' }
+        // The file of a service account. restic reads the file itself.
+        gs: { projectId: 'GOOGLE_PROJECT_ID', keyFile: 'GOOGLE_APPLICATION_CREDENTIALS' }
     };
 
     // "a endpoint" reads as a typo in the UI. Spelled out rather than derived from
@@ -73,8 +74,11 @@
     const FIELD_ARTICLE = { endpoint: 'an' };
 
     const ID_RE = /^[a-z0-9-]+$/;
+    // The other names restic documents, for a file written by hand.
     const EXTRA_ENV_FIELDS = {
-        s3: ['AWS_SESSION_TOKEN', 'AWS_REGION', 'AWS_DEFAULT_REGION']
+        s3: ['AWS_SESSION_TOKEN', 'AWS_REGION', 'AWS_DEFAULT_REGION', 'AWS_PROFILE', 'AWS_SHARED_CREDENTIALS_FILE'],
+        azure: ['AZURE_ACCOUNT_SAS', 'AZURE_ENDPOINT_SUFFIX'],
+        gs: ['GOOGLE_ACCESS_TOKEN']
     };
 
     function fail(message, detail) {
@@ -272,6 +276,8 @@
         }
         if (kind === 'sftp' && !blank(repo.path) && hasTraversal(repo.path))
             problems.push('Repository path must not contain "..".');
+        if (kind === 'gs' && !blank(repo.keyFile) && (!/^\//.test(str(repo.keyFile)) || hasTraversal(repo.keyFile)))
+            problems.push('The key file must be a plain absolute path.');
         if (kind === 'rest' && !blank(repo.url) && !/^https?:\/\//i.test(str(repo.url)))
             problems.push('REST repository URL must start with http:// or https://.');
 

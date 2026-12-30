@@ -423,6 +423,13 @@ test('envFor azure emits the account pair', () => {
 
 test('envFor gs emits only the project id', () => {
     assert.deepEqual(Repos.envFor({ kind: 'gs', projectId: 'proj-1' }), { GOOGLE_PROJECT_ID: 'proj-1' });
+    assert.deepEqual(Repos.envFor({ kind: 'gs', keyFile: '/root/gcs.json' }), { GOOGLE_APPLICATION_CREDENTIALS: '/root/gcs.json' });
+});
+
+test('validate: the key file of a service account is an absolute path', () => {
+    const at = (keyFile) => Repos.validate({ id: 'g', kind: 'gs', bucket: 'b', keyFile });
+    assert.deepEqual([at(undefined), at(''), at('/etc/hangar/repos/gcs.json')], [[], [], []]);
+    for (const bad of ['gcs.json', '~/gcs.json', '/etc/../gcs.json']) assert.match(at(bad)[0], /key file/, bad);
 });
 
 test('envFor omits blank credential values', () => {

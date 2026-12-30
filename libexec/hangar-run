@@ -364,9 +364,13 @@ ENV_FIELDS = {
     "s3": {"accessKeyId": "AWS_ACCESS_KEY_ID", "secretAccessKey": "AWS_SECRET_ACCESS_KEY"},
     "b2": {"accountId": "B2_ACCOUNT_ID", "accountKey": "B2_ACCOUNT_KEY"},
     "azure": {"accountName": "AZURE_ACCOUNT_NAME", "accountKey": "AZURE_ACCOUNT_KEY"},
-    "gs": {"projectId": "GOOGLE_PROJECT_ID"},
+    "gs": {"projectId": "GOOGLE_PROJECT_ID", "keyFile": "GOOGLE_APPLICATION_CREDENTIALS"},
 }
-EXTRA_ENV_FIELDS = {"s3": {"AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"}}
+EXTRA_ENV_FIELDS = {
+    "s3": {"AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_SHARED_CREDENTIALS_FILE"},
+    "azure": {"AZURE_ACCOUNT_SAS", "AZURE_ENDPOINT_SUFFIX"},
+    "gs": {"GOOGLE_ACCESS_TOKEN"},
+}
 
 
 def backend_env(repo):
