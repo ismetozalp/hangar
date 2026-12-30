@@ -492,8 +492,8 @@ def own_section(h, pid, ids):
 
     It may add to and remove from the folders of objects. It does not own the
     repository folder once there is a config, so nobody can remove that file. Stored
-    files belong to root and are only readable for the server: taken over, it still
-    could not change a file that is also held.
+    files belong to root and are only readable for the server: taken over, it could
+    change only what it holds open since the upload.
     """
     uid, gid = ids or (0, 0)
     with home(h) as fd, folder("serve", start=fd) as top:
