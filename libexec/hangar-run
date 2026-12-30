@@ -2252,7 +2252,15 @@ def forget_unmarked(unmarked, own, env, repo_id, snapshots):
         log("warning", "could not apply the retention policy to older snapshots",
             exit_code=code, error=last_line(err))
         return 0, ""
-    gone = [s["id"] for g in groups if isinstance(g, dict) for s in g.get("remove") or [] if s.get("id") in ours]
+    # `--tag a,b` also chooses what has more tags than that, such as the snapshots of
+    # another job. They would take the places the policy has for ours, and ours would go.
+    # So a group restic did not count over our own snapshots alone is left as it is.
+    counted = [g for g in groups if isinstance(g, dict) and all(
+        s.get("id") in ours or is_marked(s, own) for s in (g.get("keep") or []) + (g.get("remove") or []))]
+    if len(counted) < len(groups):
+        log("info", "older snapshots of this job share their tags and folders with others, "
+            "so they are kept", groups=len(groups) - len(counted))
+    gone = [s["id"] for g in counted for s in g.get("remove") or [] if s.get("id") in ours]
     if not gone:
         return 0, ""
     log("info", "applying the retention policy to older snapshots of this job", removing=len(gone))
