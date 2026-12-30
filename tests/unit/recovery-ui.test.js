@@ -1770,6 +1770,24 @@ test('an unreachable rescue image is staged rather than blamed on the operator',
     assert.equal(await c.stageIso({ name: 'hangar-drill' }), null);
 });
 
+test('a staged rescue image can be read by qemu and by nobody else', async () => {
+    const saved = globalThis.cockpit;
+    const ran = [];
+    globalThis.cockpit = { spawn: async (argv) => {
+        ran.push(argv);
+        if (argv[0] === 'runuser' || argv.includes('qemu')) throw new Error('no such group');   // as on Debian
+    } };
+    try {
+        const c = Ui.hangarRecoveryUi();
+        assert.equal(await c.stageIso({ iso: '/home/a/rear.iso', name: 'hangar-drill' }), '/var/lib/hangar/drill/hangar-drill.iso');
+    } finally {
+        if (saved === undefined) delete globalThis.cockpit; else globalThis.cockpit = saved;
+    }
+    const copies = ran.filter((a) => a[0] === 'install');
+    assert.ok(copies.every((a) => a[2] === '0640'));
+    assert.deepEqual(copies.at(-1).slice(1, 7), ['-m', '0640', '-o', 'root', '-g', 'libvirt-qemu']);
+});
+
 test('the drill disk directory is prepared, not assumed', async () => {
     // A path typed under a home directory is unreachable twice over: /home/<user>
     // is 0700 so qemu cannot traverse it, and a directory there carries a home

@@ -1542,15 +1542,20 @@
                     // Not readable, or there is no qemu user to ask as. Stage it.
                 }
                 const staged = DRILL_DIR + '/' + drillName(plan.name) + '.iso';
-                try {
-                    await cockpit.spawn(['install', '-m', '0644', iso, staged],
-                        { superuser: 'require', err: 'message' });
-                    await cockpit.spawn(['chcon', '-t', 'svirt_image_t', '--', staged],
-                        { superuser: 'require', err: 'message' }).catch(() => null);
-                    return staged;
-                } catch (e) {
-                    return null;                 // fall back to the original path
+                for (const group of QEMU_GROUPS) {
+                    try {
+                        // For the group of qemu and nobody else: the image holds the
+                        // repository password and the keys to the storage.
+                        await cockpit.spawn(['install', '-m', '0640', '-o', 'root', '-g', group, iso, staged],
+                            { superuser: 'require', err: 'message' });
+                        await cockpit.spawn(['chcon', '-t', 'svirt_image_t', '--', staged],
+                            { superuser: 'require', err: 'message' }).catch(() => null);
+                        return staged;
+                    } catch (e) {
+                        // Wrong group for this distribution — try the next one.
+                    }
                 }
+                return null;                     // fall back to the original path
             },
 
             // The guest console file must exist, and must be writable by the user
