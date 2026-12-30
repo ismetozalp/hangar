@@ -467,9 +467,6 @@
         ];
         credentialLines(job.repo).forEach((l) => lines.push(l));
         lines.push(
-            '# restic exit 3 means the snapshot was written but some files were unreadable.',
-            '# That is a partial success and must not mark the unit failed.',
-            'SuccessExitStatus=3',
             '# Type=oneshot otherwise inherits DefaultTimeoutStartSec, which would kill a',
             '# backup that legitimately runs for hours.',
             'TimeoutStartSec=' + timeout,

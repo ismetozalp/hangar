@@ -12,9 +12,6 @@ ExecStart=/usr/libexec/hangar/hangar-run %i
 LoadCredential=hangar-repo-b2-vault:/etc/hangar/repos/b2-vault.key
 LoadCredential=b2-account-key:/etc/hangar/repos/b2-vault.b2
 LoadCredential=rclone-config:/etc/hangar/repos/b2-vault.rclone.conf
-# restic exit 3 means the snapshot was written but some files were unreadable.
-# That is a partial success and must not mark the unit failed.
-SuccessExitStatus=3
 # Type=oneshot otherwise inherits DefaultTimeoutStartSec, which would kill a
 # backup that legitimately runs for hours.
 TimeoutStartSec=21600

@@ -428,8 +428,10 @@ test('rendering is deterministic across calls', () => {
 
 // ---------------------------------------------------------------- renderers
 
-test('renderService always carries the restic partial-success exit code', () => {
-    assert.ok(S.renderService(NIGHTLY).includes('\nSuccessExitStatus=3\n'));
+// The runner already answers 0 when files were unreadable. Its own 3 is a cleanup that
+// failed, and calling that a success hid it from systemctl --failed and OnFailure=.
+test('renderService lets a failed cleanup fail the unit', () => {
+    assert.ok(!S.renderService(NIGHTLY).includes('SuccessExitStatus'));
 });
 
 // Type=oneshot inherits DefaultTimeoutStartSec, which would kill a long backup.

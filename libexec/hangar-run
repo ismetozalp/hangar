@@ -10,10 +10,10 @@
 # Cockpit already has it.
 #
 # Exit contract:
-#   0  success, or success with unreadable files (restic exit 3) — see NOTE below
+#   0  success, or success with unreadable files (restic's exit 3) — see NOTE below
 #   1  configuration error
 #   2  backup failed
-#   3  retention/prune failed after a successful backup
+#   3  retention/prune failed after a successful backup. Not restic's 3: the unit fails
 #   4  a hook failed
 # 130  the run was stopped by a signal
 #
