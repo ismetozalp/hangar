@@ -132,8 +132,7 @@ test('a snapshot carries the mark of its job, and only those with it are thinned
 });
 
 test('a printed plan does not show the password in the URL of a REST server', () => {
-    const urls = { 'https://me:s3cret@rest.example:8000/r@1/': 'rest:https://***@rest.example:8000/r@1/',
-        'https://me:s3cret/x@rest.example/': 'rest:https://***@rest.example/',
+    const urls = { 'https://me:s3cret@rest.example:8000/r@1/': 'rest:https://rest.example:8000/r@1/',
         'https://rest.example:8000/a@b/': 'rest:https://rest.example:8000/a@b/' };
     for (const [url, shown] of Object.entries(urls)) {
         const repo = { id: 'main', kind: 'rest', url, sizeLimit: '1 GB' };
@@ -1301,7 +1300,7 @@ test('the post hook can read the record of its own run', async () => {
 
 test('the repository in the record does not depend on its login', async () => {
     const seen = [];
-    for (const login of ['', 'me:one@', 'me:t/w@o@']) {
+    for (const login of ['', 'me:one@', 'me:t%2Fw@o@']) {
         await withStubHost(PLAIN_JOB, { restic: RESTIC_STUB_OK }, async (host) => {
             fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'), JSON.stringify(
                 { id: 'main', kind: 'rest', url: 'https://' + login + 'rest.example:8000/r' }));

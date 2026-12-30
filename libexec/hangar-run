@@ -40,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 CONF_DIR = os.environ.get("HANGAR_CONF_DIR", "/etc/hangar")
 STATE_DIR = os.environ.get("HANGAR_STATE_DIR", "/var/lib/hangar/state")
@@ -329,8 +330,46 @@ def _join_two(scheme, name, prefix):
 LOGIN_RE = re.compile(r"\A([^/]*://)(?:[^/?#]*@|[^/?#:@\[]*:[^/?#@]*[^0-9/?#@][^/?#@]*[/?#].*@)", re.DOTALL)
 
 
+# A URL that restic can parse, in its parts. Mirror of ADDRESS_RE in js/core/repos.js.
+# A query or a fragment means nothing to restic, and is where a password with an
+# unescaped ? or # would end up. An unescaped / after digits cannot be told from a port:
+# https://user:12/rest@host is a valid URL for a host called user.
+ADDRESS_RE = re.compile(
+    r"([hH][tT][tT][pP][sS]?://)"
+    r"(?:((?:[A-Za-z0-9._~!$&'()*+,;=@-]|%[0-9A-Fa-f]{2})*)"
+    r"(:(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)?@)?"
+    r"((?:[A-Za-z0-9._\x80-\U0010ffff-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]*)?"
+    r"(?:/(?:[^\x00-\x1f\x7f%?#]|%[0-9A-Fa-f]{2})*)?)")
+
+
+def split_login(repo):
+    """(the address without a login, the login as environment) of a REST or S3 repository.
+
+    restic repeats a URL it cannot parse in its error, with the password in it, and that
+    goes to the journal. So such a URL never reaches restic, and a login travels in the
+    environment.
+    """
+    rest = repo.get("kind") == "rest"
+    if rest:
+        address = str(repo["url"])
+    else:
+        prefix = repo.get("prefix") or ""
+        address = "%s/%s%s" % (repo["endpoint"], repo["bucket"], "" if prefix == "" else "/" + prefix)
+        if "://" not in address:
+            return address, {}
+    m = ADDRESS_RE.fullmatch(address)
+    # surrogateescape: a password can be bytes that are no text.
+    user, password = (urllib.parse.unquote(v or "", errors="surrogateescape") for v in m.group(2, 3)) if m else ("", "")
+    if not m or NUL in user + password:
+        die(1, "the address of the repository is not a valid URL — write special characters "
+               "in a password as % and two digits", repo=str(repo.get("id")))
+    login = {"RESTIC_REST_USERNAME": user, "RESTIC_REST_PASSWORD": password[1:]}
+    # An S3 endpoint has no login, and restic ignores one.
+    return m.group(1) + m.group(4), login if rest and (user or password) else {}
+
+
 def repo_url(repo):
-    """Mirror of HangarRepos.buildUrl in js/core/repos.js.
+    """Mirror of HangarRepos.buildUrl in js/core/repos.js. It never holds a login.
 
     Kept deliberately small and duplicated rather than shelling out to node: this
     helper must work with no Cockpit session present. tests/integration/hangar-run
@@ -348,11 +387,9 @@ def repo_url(repo):
         user = repo.get("user") or ""
         return "sftp:%s%s:%s" % (user + "@" if user else "", repo["host"], repo["path"])
     if kind == "rest":
-        return "rest:%s" % repo["url"]
+        return "rest:%s" % split_login(repo)[0]
     if kind == "s3":
-        prefix = repo.get("prefix") or ""
-        return "s3:%s/%s%s" % (repo["endpoint"], repo["bucket"],
-                               "" if prefix == "" else "/" + prefix)
+        return "s3:%s" % split_login(repo)[0]
     if kind == "b2":
         return _join_two("b2", repo["bucket"], repo.get("prefix"))
     if kind == "azure":
@@ -386,7 +423,8 @@ def backend_env(repo):
     """Mirror of HangarRepos.envFor: the credentials restic reads from its environment.
 
     The selected backend determines which environment names a repository owns.
-    The form's fields override the corresponding entries in a credentials map.
+    The form's fields override the corresponding entries in a credentials map, and the
+    login in a URL.
     """
     def text(value):
         # Text, or a whole number typed without quotes. Same rules as
@@ -400,7 +438,7 @@ def backend_env(repo):
     kind = repo.get("kind")
     fields = ENV_FIELDS.get(kind, {})
     allowed = set(fields.values()) | EXTRA_ENV_FIELDS.get(kind, set())
-    env = {}
+    env = split_login(repo)[1] if kind == "rest" else {}
     creds = repo.get("credentials")
     if isinstance(creds, dict):
         for name, value in creds.items():
@@ -1547,17 +1585,6 @@ def build_plan(job, repo):
     return plan
 
 
-def without_passwords(plan):
-    """The plan with the login taken out of the URL in every restic command."""
-    def shown(value):
-        if isinstance(value, dict):
-            return {key: shown(v) for key, v in value.items()}
-        if isinstance(value, list) and value[:2] == ["restic", "-r"]:
-            return value[:2] + [LOGIN_RE.sub(r"\1***@", value[2])] + value[3:]
-        return value
-    return {key: shown(value) for key, value in plan.items()}
-
-
 class SourceFailed(Exception):
     """A step that prepares a source, such as stopping a container, failed."""
 
@@ -2411,7 +2438,7 @@ def run_job(argv, run):
         # helper and js/core/* agree on how a job becomes a restic command line.
         # The names of the credentials, never their values: a plan gets pasted into
         # bug reports.
-        shown = without_passwords(dict(plan, env={name: "***" for name in plan["env"]}))
+        shown = dict(plan, env={name: "***" for name in plan["env"]})
         json.dump(shown, sys.stdout, sort_keys=True, indent=2)
         sys.stdout.write("\n")
         return 0

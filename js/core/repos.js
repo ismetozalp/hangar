@@ -122,6 +122,44 @@
         return scheme + ':' + name + (str(path) === '' ? '' : ':' + str(path));
     }
 
+    // A URL that restic can parse, in its parts: scheme, user, password, and the rest. Must
+    // match ADDRESS_RE in libexec/hangar-run, which says what it leaves out and why.
+    const ADDRESS_RE = new RegExp('^([hH][tT][tT][pP][sS]?://)' +
+        "(?:((?:[A-Za-z0-9._~!$&'()*+,;=@-]|%[0-9A-Fa-f]{2})*)" +
+        "(:(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)?@)?" +
+        '((?:[A-Za-z0-9._\\x80-\\u{10ffff}-]+|\\[[0-9A-Fa-f:.]+\\])(?::[0-9]*)?' +
+        '(?:/(?:[^\\x00-\\x1f\\x7f%?#]|%[0-9A-Fa-f]{2})*)?)$', 'u');
+    const BAD_ADDRESS = 'The address is not a valid URL. Write special characters in a password as % and two digits.';
+
+    // The address without a login, and the login for the environment of restic. null when
+    // restic could not parse the address: it would repeat it in its error, with the
+    // password in it, and an error ends up in the journal.
+    function splitLogin(repo) {
+        const rest = str(repo.kind) === 'rest';
+        const address = rest ? str(repo.url)
+            : str(repo.endpoint) + '/' + str(repo.bucket) + (str(repo.prefix) === '' ? '' : '/' + str(repo.prefix));
+        if (!rest && address.indexOf('://') < 0) return { address: address, env: {} };
+        const m = ADDRESS_RE.exec(address);
+        if (!m) return null;
+        let user, password;
+        try {
+            user = decodeURIComponent(m[2] || '');
+            password = decodeURIComponent(m[3] || '');
+        } catch (e) { return null; }        // bytes that are no text cannot leave a browser
+        if ((user + password).includes(String.fromCharCode(0))) return null;
+        // An S3 endpoint has no login, and restic ignores one.
+        return { address: m[1] + m[4], env: rest && (user || password)
+            ? { RESTIC_REST_USERNAME: user, RESTIC_REST_PASSWORD: password.slice(1) } : {} };
+    }
+
+    function addressOf(repo) {
+        const split = splitLogin(repo);
+        // Never the address itself, in the message or beside it.
+        if (!split) fail(BAD_ADDRESS, { field: str(repo.kind) === 'rest' ? 'url' : 'endpoint' });
+        return split.address;
+    }
+
+    // Never holds a login: that is in envFor(), as command lines are readable by everyone.
     function buildUrl(repo) {
         if (!repo || typeof repo !== 'object') fail('Repository definition is missing.', repo);
         const kind = str(repo.kind);
@@ -134,10 +172,9 @@
         case 'sftp':
             return 'sftp:' + (blank(repo.user) ? '' : str(repo.user) + '@') + str(repo.host) + ':' + str(repo.path);
         case 'rest':
-            return 'rest:' + str(repo.url);
+            return 'rest:' + addressOf(repo);
         case 's3':
-            return 's3:' + str(repo.endpoint) + '/' + str(repo.bucket) +
-                (str(repo.prefix) === '' ? '' : '/' + str(repo.prefix));
+            return 's3:' + addressOf(repo);
         case 'b2':
             return joinTwo('b2', str(repo.bucket), repo.prefix);
         case 'azure':
@@ -276,6 +313,9 @@
         }
         if (kind === 'sftp' && !blank(repo.path) && hasTraversal(repo.path))
             problems.push('Repository path must not contain "..".');
+        // Another scheme has a sentence of its own below.
+        if ((kind === 'rest' ? /^https?:\/\//i.test(str(repo.url)) : kind === 's3' && !blank(repo.endpoint)) && !splitLogin(repo))
+            problems.push(BAD_ADDRESS);
         if (kind === 'gs' && !blank(repo.keyFile) && (!/^\//.test(str(repo.keyFile)) || hasTraversal(repo.keyFile)))
             problems.push('The key file must be a plain absolute path.');
         if (kind === 'rest' && !blank(repo.url) && !/^https?:\/\//i.test(str(repo.url)))
@@ -293,13 +333,14 @@
 
     // Two shapes exist on disk and both must work: the form saves its own field
     // names (accessKeyId), and a hand-written file can carry a `credentials` map
-    // of environment names. The form's fields win, because those are the ones a
-    // user can see and edit. backend_env() in libexec/hangar-run is the mirror of
-    // this function; the integration tests assert that the two agree.
+    // of environment names, or a login in its URL. The form's fields win, because
+    // those are the ones a user can see and edit. backend_env() in libexec/hangar-run
+    // is the mirror of this function; the integration tests assert that the two agree.
     function envFor(repo) {
         const env = {};
         if (!repo || typeof repo !== 'object') return env;
         const kind = str(repo.kind);
+        if (kind === 'rest') Object.assign(env, (splitLogin(repo) || {}).env);
         if (!Object.hasOwn(ENV_FIELDS, kind)) return env;
         const map = ENV_FIELDS[kind];
         const allowed = new Set([...Object.values(map), ...(EXTRA_ENV_FIELDS[kind] || [])]);

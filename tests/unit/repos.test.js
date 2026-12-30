@@ -432,6 +432,33 @@ test('validate: the key file of a service account is an absolute path', () => {
     for (const bad of ['gcs.json', '~/gcs.json', '/etc/../gcs.json']) assert.match(at(bad)[0], /key file/, bad);
 });
 
+test('a login in a URL goes into the environment, and never into the address', () => {
+    const rest = (url, more) => { const r = Object.assign({ kind: 'rest', url }, more); return [Repos.buildUrl(r), Repos.envFor(r)]; };
+    const login = (user, password) => ({ RESTIC_REST_USERNAME: user, RESTIC_REST_PASSWORD: password });
+    assert.deepEqual(rest('https://me:p%40s%2Fs@h:8000/r@1/'), ['rest:https://h:8000/r@1/', login('me', 'p@s/s')]);
+    assert.deepEqual(rest('https://me:p@ss@[fd00::1]/my r/'), ['rest:https://[fd00::1]/my r/', login('me', 'p@ss')]);
+    assert.deepEqual(rest('https://h/r/'), ['rest:https://h/r/', {}]);
+    // restic ignores a login in an S3 endpoint.
+    const s3 = { kind: 's3', endpoint: 'https://me:pw@h', bucket: 'b', accessKeyId: 'AKIA' };
+    assert.deepEqual([Repos.buildUrl(s3), Repos.envFor(s3)], ['s3:https://h/b', { AWS_ACCESS_KEY_ID: 'AKIA' }]);
+});
+
+test('an address restic cannot parse is a problem, and no message repeats it', () => {
+    for (const bad of ['%zz', '%', '%00', '%ff', '/x', '?x', '#x', ' x', '\n', '\\']) {
+        for (const repo of [{ id: 'r', kind: 'rest', url: 'https://me:s3cret' + bad + '@h/r/' },
+            { id: 'r', kind: 's3', endpoint: 'https://me:s3cret' + bad + '@h', bucket: 'b' }]) {
+            const problems = Repos.validate(repo);
+            assert.equal(problems.length, 1, JSON.stringify(bad));
+            assert.match(problems[0], /not a valid URL/);
+            assert.throws(() => Repos.buildUrl(repo), (e) => {
+                assert.doesNotMatch(e.message + JSON.stringify(e), /s3cret/);
+                return e.name === 'HangarError';
+            });
+            assert.doesNotThrow(() => Repos.envFor(repo));
+        }
+    }
+});
+
 test('envFor omits blank credential values', () => {
     assert.deepEqual(Repos.envFor({ kind: 's3', accessKeyId: 'AKIA1', secretAccessKey: '  ' }),
         { AWS_ACCESS_KEY_ID: 'AKIA1' });
