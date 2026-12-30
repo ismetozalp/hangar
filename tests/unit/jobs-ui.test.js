@@ -42,6 +42,11 @@ function sampleJob() {
     };
 }
 
+// Without commands of its own, so the browser may run it.
+function plainJob(extra) {
+    return Object.assign(sampleJob(), { hooks: {} }, extra);
+}
+
 function codes(problems) { return problems.map((p) => p.code); }
 
 // --- module shape --------------------------------------------------------
@@ -550,7 +555,8 @@ test('backupOpts turns a stored job into restic run options', () => {
     assert.equal(opts.passwordFile, '/etc/hangar/repos/nas.key');
     assert.deepEqual(opts.paths, ['/etc', '/home']);
     assert.deepEqual(opts.excludes, ['*.tmp']);
-    assert.deepEqual(opts.tags, ['nightly']);
+    // The mark of the job first, as the runner sets it, and then the user's own.
+    assert.deepEqual(opts.tags, ['hangar-job=nightly', 'nightly']);
     assert.equal(opts.oneFileSystem, true);
 });
 
@@ -939,7 +945,7 @@ REMEDIABLE.forEach((pair) => {
         await withStubs(world, async () => {
             const c = Jobs.hangarJobsUi();
             await c.reload();
-            await c.startBackup(sampleJob());
+            await c.startBackup(plainJob());
 
             assert.ok(c.failure, 'no failure was reported');
             assert.equal(c.failure.remediation, pair[1]);
@@ -967,7 +973,7 @@ test('READ_ERRORS is a partial success: a warning listing the files, never a fai
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
 
         assert.equal(c.failure, null, 'a written snapshot was reported as a failure');
         assert.ok(c.partial);
@@ -991,7 +997,7 @@ test('a resolved partial result lists its files too', async () => {
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.equal(c.failure, null);
         assert.deepEqual(c.partial.files, ['/var/lib/x — permission denied']);
         assert.equal(c.partial.message, '');
@@ -1007,7 +1013,7 @@ test('a partial restic named no files for says so rather than showing an empty l
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.deepEqual(c.partial.files, []);
         assert.match(c.partial.message, /no detail/);
     });
@@ -1037,7 +1043,7 @@ test('a cancelled backup is neutral: no failure, no warning', async () => {
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.equal(c.failure, null);
         assert.equal(c.partial, null);
         assert.equal(c.run, null);
@@ -1053,7 +1059,7 @@ test('an untyped throw from the engine still reaches the user', async () => {
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.ok(c.failure);
         assert.match(c.failure.message, /not a function/);
         assert.equal(c.failure.remediation, null, 'an untyped error has no one-click fix');
@@ -1065,7 +1071,7 @@ test('a backup pointed at a repository that is gone reports it without a bogus a
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.ok(c.failure);
         assert.match(c.failure.message, /no longer exists/);
         assert.equal(c.failure.remediation, null);
@@ -1082,7 +1088,7 @@ test('a backup is refused against a repository whose definition could not be rea
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.equal(ran, false, 'restic must not run against a repository we could not read');
         assert.ok(c.failure);
         assert.match(c.failure.message, /could not be read/);
@@ -1097,7 +1103,7 @@ test('a repository definition too broken to build a URL from becomes a banner, n
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.ok(c.failure);
         assert.match(c.failure.message, /Unknown repository kind/);
         assert.equal(c.run, null);
@@ -1120,7 +1126,7 @@ test('progress updates the run card, and a late progress line after the run is h
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        const original = c.startBackup(sampleJob());
+        const original = c.startBackup(plainJob());
         // The card exists while the run does.
         sawPercent = c.run && c.run.percent;
         await original;
@@ -1150,7 +1156,7 @@ test('unlocking runs restic unlock and then repeats the backup', async () => {
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.equal(c.failure.remediation, 'unlock');
 
         await c.applyRemediation();
@@ -1175,7 +1181,7 @@ test('a remediation that itself fails replaces the banner instead of vanishing',
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         await c.applyRemediation();
         assert.ok(c.failure, 'the failure was silently cleared');
         assert.match(c.failure.message, /went away/);
@@ -1193,7 +1199,7 @@ test('remediating against a repository that has since been deleted explains itse
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         c.repos = [];                       // deleted from another tab
         await c.applyRemediation();
         assert.ok(c.failure, 'clicking the action must not just clear the error');
@@ -1218,7 +1224,7 @@ test('the wrong-password action stores the new password and does not keep it', a
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         assert.equal(c.failure.remediation, 'reprompt');
         await c.applyRemediation();
         assert.deepEqual(calls.filter((x) => x[0] === 'writeKey'), [['writeKey', 'nas', 'hunter2']]);
@@ -1240,7 +1246,7 @@ test('cancelling the password prompt leaves the failure in place and writes noth
     await withStubs(world, async () => {
         const c = Jobs.hangarJobsUi();
         await c.reload();
-        await c.startBackup(sampleJob());
+        await c.startBackup(plainJob());
         await c.applyRemediation();
         assert.equal(calls.filter((x) => x[0] === 'writeKey').length, 0);
         assert.ok(c.failure);
@@ -1675,6 +1681,7 @@ test('backupOpts never throws, whatever the stored job holds', () => {
         assert.doesNotThrow(() => backupOpts(bad, '/srv', '/k'));
     });
     assert.deepEqual(backupOpts(null, '/srv', '/k').paths, []);
+    assert.deepEqual(backupOpts({}, '/srv', '/k').tags, [], 'a mark without a job');
 });
 
 test('validateForm never throws, for any shape of form or taken list', () => {
@@ -2347,7 +2354,12 @@ test('a job the browser cannot back up correctly is handed to its unit instead',
     // Running restic here for a container job would back up an empty path vector
     // and report success. The unit resolves the mount points and unwinds the
     // pause in a try/finally that survives this page being closed.
-    assert.equal(runsInBrowser(sampleJob()), true);
+    assert.equal(runsInBrowser(plainJob()), true);
+    // The commands of a job run in hangar-run only, and so do several exclude files.
+    assert.equal(runsInBrowser(plainJob({ hooks: { pre: 'pg_dumpall > /srv/dump.sql' } })), false);
+    assert.equal(runsInBrowser(plainJob({ hooks: { post: 'rm /srv/dump.sql' } })), false);
+    assert.equal(runsInBrowser(sampleJob()), false);
+    assert.equal(runsInBrowser({ sources: [{ paths: ['/etc'], excludeFile: ['/a', '/b'] }] }), false);
     assert.equal(runsInBrowser({ sources: [{ kind: 'container', volumes: ['a'] }] }), false);
     assert.equal(runsInBrowser({ sources: [{ kind: 'libvirt', domains: ['a'] }] }), false);
     assert.equal(runsInBrowser({}), true);
@@ -2976,7 +2988,7 @@ test('a job mixing files with volumes is handed to its unit, not run by halves',
     }), false);
 
     // Unchanged for everything that was already right.
-    assert.equal(runsInBrowser(sampleJob()), true);
+    assert.equal(runsInBrowser(plainJob()), true);
     assert.equal(runsInBrowser({}), true);
     assert.equal(runsInBrowser({ sources: [{ paths: ['/etc'] }] }), true, 'kind-less means filesystem');
 });

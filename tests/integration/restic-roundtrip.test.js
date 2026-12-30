@@ -161,6 +161,25 @@ test('restore reproduces file contents exactly', { skip }, () => {
     } finally { sb.cleanup(); }
 });
 
+test('restore brings back the chosen file and no other, whatever its name', { skip }, () => {
+    const sb = makeSandbox();
+    try {
+        const names = ['x[1].txt', 'x1.txt', 'a*', 'abc', 'b\\c', 'bc', 'q?', 'qq', '[', '!n', '$HOME', ' s '];
+        seed(sb, Object.fromEntries(names.map((n) => [n, 'content of ' + n])));
+        restic(sb, 'init');
+        restic(sb, 'backup', { paths: [sb.data] });
+        names.forEach((name, i) => {
+            const target = path.join(sb.root, 'out' + i);
+            restic(sb, 'restore', { snapshot: 'latest', target, include: [path.join(sb.data, name)] });
+            const dir = path.join(target, sb.data);
+            assert.deepEqual(fs.existsSync(dir) ? fs.readdirSync(dir) : [], [name]);
+            assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), 'content of ' + name);
+        });
+    } finally {
+        sb.cleanup();
+    }
+});
+
 test('restore preserves file mode', { skip }, () => {
     const sb = makeSandbox();
     try {

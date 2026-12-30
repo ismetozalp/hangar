@@ -156,11 +156,13 @@ test('ID_RE is anchored — no partial matches', () => {
 // theme: repositories, jobs, settings and the DR config too.
 
 test('directory modes mirror what make install creates', () => {
-    // repos/ holds repository passwords alongside the definitions, so it is 0700
-    // while the rest is ordinary world-readable configuration.
+    // repos/ holds repository passwords alongside the definitions, and a job can have one
+    // in a hook, so both are 0700 while the rest is ordinary world-readable configuration.
     assert.equal(C.dirModeFor('/etc/hangar'), '0755');
-    assert.equal(C.dirModeFor('/etc/hangar/jobs'), '0755');
+    assert.equal(C.dirModeFor('/etc/hangar/jobs'), '0700');
     assert.equal(C.dirModeFor('/etc/hangar/repos'), '0700');
+    const make = require('node:fs').readFileSync(require('node:path').join(__dirname, '../../Makefile'), 'utf8');
+    for (const dir of ['jobs', 'repos']) assert.match(make, new RegExp('install -d -m 0700 \\$\\(SYSCONF\\)/' + dir));
 });
 
 test('an unknown directory gets the conservative default, not repos mode', () => {

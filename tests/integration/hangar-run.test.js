@@ -65,10 +65,40 @@ test('builds a backup command for a local repository', () => {
         assert.equal(p.backup[2], '/srv/backup');
         assert.ok(p.backup.includes('backup'));
         assert.ok(p.backup.includes('--json'));
-        assert.ok(p.backup.includes('/home'));
-        assert.ok(p.backup.includes('/etc'));
+        assert.deepEqual(p.backup.slice(-3), ['--', '/home', '/etc']);
         assert.ok(p.backup.includes('--exclude'));
         assert.ok(p.backup.includes('*.tmp'));
+    });
+});
+
+test('drains Restic stderr while reading the backup summary', () => {
+    const script = `import runpy, sys
+runner = runpy.run_path(sys.argv[1])
+code, summary, _, diagnostic = runner["stream_restic"](
+    [sys.executable, "-c", 'import json, sys; sys.stderr.write("x" * 256000); print(json.dumps({"message_type": "summary"}))'],
+    None, "backup")
+assert code == 0 and summary["message_type"] == "summary" and len(diagnostic) == 256000
+`;
+    execFileSync('python3', ['-c', script, HELPER], { timeout: 5000, stdio: 'pipe' });
+});
+
+test('an error line of restic that is JSON but no object does not end the run', () => {
+    const script = `import runpy, sys
+runner = runpy.run_path(sys.argv[1])
+code, summary, _, _ = runner["stream_restic"](
+    [sys.executable, "-c", 'import json, sys; sys.stderr.write("null\\\\n12\\\\n[]\\\\n"); print(json.dumps({"message_type": "summary"}))'],
+    None, "backup")
+assert code == 0 and summary["message_type"] == "summary"
+`;
+    execFileSync('python3', ['-c', script, HELPER], { timeout: 5000, stdio: 'pipe' });
+});
+
+test('the password file follows the name of the repository file, not an id written in it', () => {
+    withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
+        const file = path.join(dir, 'repos', 'main.json');
+        fs.writeFileSync(file, JSON.stringify({ ...LOCAL_REPO, id: '../../elsewhere/other' }));
+        const p = plan(dir, 'nightly');
+        assert.equal(p.backup[p.backup.indexOf('--password-file') + 1], path.join(dir, 'repos', 'main.key'));
     });
 });
 
@@ -79,6 +109,39 @@ test('password file falls back to the on-disk key when no credential is present'
         assert.ok(i > 0);
         assert.equal(p.backup[i + 1], path.join(dir, 'repos', 'main.key'));
     });
+});
+
+// What follows the host and the mark of the job.
+function policyOf(forget) {
+    const at = forget.indexOf('--prune') + 1;
+    assert.deepEqual(forget.slice(at, at + 3).concat(forget[at + 3].replace(/=.*/, '=')),
+        ['--host', os.hostname(), '--tag', Retention.JOB_TAG]);
+    return forget.slice(at + 4);
+}
+
+test('a snapshot carries the mark of its job, and only those with it are thinned', () => {
+    // The id is the name of the file, like for a repository.
+    withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
+        fs.writeFileSync(path.join(dir, 'jobs', 'nightly.json'), JSON.stringify({ ...SIMPLE_JOB, id: 'other' }));
+        const p = plan(dir, 'nightly');
+        for (const argv of [p.backup, p.forget]) {
+            assert.equal(argv[argv.indexOf('--tag') + 1], Retention.jobTag('nightly'));
+            assert.equal(argv[argv.indexOf('--host') + 1], os.hostname());
+        }
+    });
+});
+
+test('a printed plan does not show the password in the URL of a REST server', () => {
+    const urls = { 'https://me:s3cret@rest.example:8000/r@1/': 'rest:https://rest.example:8000/r@1/',
+        'https://rest.example:8000/a@b/': 'rest:https://rest.example:8000/a@b/' };
+    for (const [url, shown] of Object.entries(urls)) {
+        const repo = { id: 'main', kind: 'rest', url, sizeLimit: '1 GB' };
+        withConfig([repo], [SIMPLE_JOB], (dir) => {
+            const p = plan(dir, 'nightly');
+            assert.doesNotMatch(JSON.stringify(p), /s3cret/);
+            for (const argv of [p.backup, p.forget, p.unmarked.select, p.guard.stats]) assert.equal(argv[2], shown);
+        });
+    }
 });
 
 test('forget command carries the retention policy and --prune', () => {
@@ -100,7 +163,7 @@ test('retention args agree with js/core/retention.js', () => {
     withConfig([LOCAL_REPO], [SIMPLE_JOB], (dir) => {
         const p = plan(dir, 'nightly');
         const jsArgs = Retention.toArgs(SIMPLE_JOB.retention);
-        const pyArgs = p.forget.slice(p.forget.indexOf('--prune') + 1);
+        const pyArgs = policyOf(p.forget);
         assert.deepEqual(pyArgs, jsArgs,
             'python and javascript disagree on retention args');
     });
@@ -212,10 +275,10 @@ test('a job naming a nonexistent repository is a configuration error', () => {
 
 test('backend credentials are exported as environment, never as CLI arguments', () => {
     // Anything on argv is visible in `ps` to every user on the box.
-    const repo = Object.assign({}, LOCAL_REPO, {
-        id: 'main',
+    const repo = {
+        id: 'main', kind: 's3', endpoint: 'backup.example', bucket: 'snapshots',
         credentials: { AWS_ACCESS_KEY_ID: 'AKIA', AWS_SECRET_ACCESS_KEY: 'shhh' }
-    });
+    };
     withConfig([repo], [SIMPLE_JOB], (dir) => {
         const p = plan(dir, 'nightly');
         // Names only: a printed plan ends up in bug reports.
@@ -890,7 +953,7 @@ test('a retention failure that is not a lock is not retried', async () => {
     await withStubHost(job, { restic: RESTIC_STUB_FORGET_BROKEN }, async (host) => {
         host.env.HANGAR_PRUNE_LOCK_WAIT = '0';
         const res = runStub(host, job.id);
-        assert.equal(res.code, 3, 'the documented exit for a failed prune');
+        assert.equal(res.code, 6, 'the documented exit for a failed prune');
         const forgets = host.commands().filter((c) => / forget /.test(c + ' '));
         assert.equal(forgets.length, 1, 'tried once, reported, stopped');
         assert.equal(host.state().status, 'prune-failed');
@@ -1051,11 +1114,13 @@ const CREDENTIAL_REPOS = {
     's3 from the form': formRepo('s3', S3_FIELDS),
     'b2 from the form': formRepo('b2', { bucket: 'bk', accountId: 'id', accountKey: 'key' }),
     'azure from the form': formRepo('azure', { container: 'c', accountName: 'n', accountKey: 'key' }),
-    'gs from the form': formRepo('gs', { bucket: 'bk', projectId: 'p' }),
+    'gs from the form': formRepo('gs', { bucket: 'bk', projectId: 'p', keyFile: '/root/gcs.json' }),
+    'gs from a hand-written map': { id: 'main', kind: 'gs', bucket: 'b',
+        credentials: { GOOGLE_APPLICATION_CREDENTIALS: '/root/gcs.json', GOOGLE_ACCESS_TOKEN: 'shhh', AWS_ACCESS_KEY_ID: 'x' } },
     'a hand-written map': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b',
         credentials: { AWS_ACCESS_KEY_ID: 'AKIA', AWS_SECRET_ACCESS_KEY: 'shhh' } },
     'both, where the form wins': Object.assign(formRepo('s3', S3_FIELDS),
-        { credentials: { AWS_ACCESS_KEY_ID: 'old', AWS_SESSION_TOKEN: 'tok' } }),
+        { credentials: { AWS_ACCESS_KEY_ID: 'old', AWS_SESSION_TOKEN: 'tok', B2_ACCOUNT_KEY: 'other-backend', HANGAR_TEST_SETTING: 'unrelated' } }),
     'unusable values': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b', accessKeyId: '  ',
         credentials: { 'A=B': 'x', AWS_SESSION_TOKEN: null, AWS_PROFILE: '', AWS_REGION: ['x'], AWS_OK: true } },
     'values the two languages could read differently': { id: 'main', kind: 'b2', bucket: 'b',
@@ -1066,12 +1131,15 @@ const CREDENTIAL_REPOS = {
 
 for (const [name, repo] of Object.entries(CREDENTIAL_REPOS)) {
     test('restic gets the same credentials from the runner as from the page: ' + name, async () => {
-        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_'];
+        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_', 'HANGAR_TEST_SETTING'];
         const stub = `#!/bin/sh
 env | grep -E '^(${names.join('|')}|A=)' | sort > "$HANGAR_CONF_DIR/env.$(echo "$*" | grep -q ' forget ' && echo forget || echo backup)"
 echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
 `;
+        const hook = (phase) =>
+            `env | grep -E '^(${names.join('|')})' > "$HANGAR_CONF_DIR/env.${phase}" || true`;
         const job = { id: 'vols', repo: 'main', retention: { daily: 7 },
+            hooks: { pre: hook('pre'), post: hook('post') },
             sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
         await withStubHost(job, { restic: stub }, async (host) => {
             for (const k of Object.keys(host.env)) if (names.some((n) => k.startsWith(n))) delete host.env[k];
@@ -1083,6 +1151,9 @@ echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
             for (const op of ['backup', 'forget']) {
                 const got = fs.readFileSync(path.join(host.dir, 'env.' + op), 'utf8').split('\n').filter(Boolean);
                 assert.deepEqual(got.sort(), want.slice().sort(), op);
+            }
+            for (const op of ['pre', 'post']) {
+                assert.equal(fs.readFileSync(path.join(host.dir, 'env.' + op), 'utf8'), '', op);
             }
             assert.ok(!/shhh/.test(res.stderr + res.stdout), 'a secret reached the journal');
         });
@@ -1187,11 +1258,11 @@ ${SUMMARY}
 exit 0
 `;
     await withStubHost(RETENTION_JOB, { restic: stub }, async (host) => {
-        assert.equal(runToEnd(host).status, 3);
+        assert.equal(runToEnd(host).status, 6);
         const good = host.state().last_complete;
         assert.equal(good.snapshot, 'new');
         fs.writeFileSync(path.join(host.dir, 'unreadable'), '');
-        assert.equal(runToEnd(host).status, 3);
+        assert.equal(runToEnd(host).status, 6);
         assert.equal(host.state().status, 'prune-failed');
         assert.deepEqual(host.state().last_complete, good);
     });
@@ -1229,7 +1300,7 @@ test('the post hook can read the record of its own run', async () => {
 
 test('the repository in the record does not depend on its login', async () => {
     const seen = [];
-    for (const login of ['', 'me:one@', 'me:t/w@o@']) {
+    for (const login of ['', 'me:one@', 'me:t%2Fw@o@']) {
         await withStubHost(PLAIN_JOB, { restic: RESTIC_STUB_OK }, async (host) => {
             fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'), JSON.stringify(
                 { id: 'main', kind: 'rest', url: 'https://' + login + 'rest.example:8000/r' }));
@@ -1238,6 +1309,19 @@ test('the repository in the record does not depend on its login', async () => {
         });
     }
     assert.equal(new Set(seen).size, 1);
+});
+
+test('an @ in the path of a URL does not make two repositories one', () => {
+    const script = `import json, runpy, sys
+identity = runpy.run_path(sys.argv[1])["repository_identity"]
+print(json.dumps([identity("main", u) for u in json.loads(sys.argv[2])]))`;
+    const ids = (urls) => JSON.parse(execFileSync('python3', ['-c', script, HELPER, JSON.stringify(urls)], { encoding: 'utf8' }));
+    const different = ids(['rest:https://a.example/x@1/', 'rest:https://b.example/x@1/', 'rest:https://b.example/y@1/',
+        'rest:https://[fd00::1]:8000/x@1/', 'rest:https://[fd00::2]:8000/x@1/', 'rest:https://b.example:8000/x@1/', 'rest:https://1/',
+        'rest:https://b.example/x://y@1/', 'rest:https://b.example/x://z@1/', '/mnt/x://y@1', '/mnt/x://1']);
+    assert.equal(new Set(different).size, different.length);
+    const same = ids(['rest:https://b.example:8000/x@1/', 'rest:https://me@b.example:8000/x@1/', 'rest:https://me:p@ss@b.example:8000/x@1/']);
+    assert.equal(new Set(same).size, 1);
 });
 
 test('a prune whose restic was stopped ends the run as stopped', async () => {
@@ -1280,5 +1364,29 @@ ${SUMMARY}
         assert.equal(host.state().snapshot, 'new');
         assert.equal(host.state().post_failures, 0);
         assert.equal(host.state().prune_kind, 'CANCELLED');
+    });
+});
+
+// The page describes and accepts both spellings of a retention setting. A runner that
+// knew only one of them ignored the other and deleted what it was there to keep.
+test('every spelling of a retention setting the page accepts keeps the same snapshots', () => {
+    const policies = [{ keepDaily: 30, monthly: 2 }, { keepLast: 3 }, { keepWithin: ' 7d ', last: 1 }, { keepTag: 'gold', daily: 7 },
+        { tag: ['a', ' b '], keepYearly: 5 }, { daily: 7, keepDaily: 1 }, { keepHourly: 0, weekly: 4, tags: ' x ' },
+        { keepWeekly: 4, keepMonthly: 6 }];
+    policies.forEach((p) => assert.deepEqual(Retention.validate(p), [], JSON.stringify(p)));
+    const jobs = policies.map((retention, i) => Object.assign({}, SIMPLE_JOB, { id: 'r' + i, retention }));
+    withConfig([LOCAL_REPO], jobs, (dir) => {
+        policies.forEach((p, i) => {
+            const forget = plan(dir, 'r' + i).forget;
+            assert.deepEqual(policyOf(forget), Retention.toArgs(p), JSON.stringify(p));
+        });
+    });
+});
+
+test('a retention setting that is not understood is refused, not passed over', () => {
+    const job = Object.assign({}, SIMPLE_JOB, { retention: { wekly: 52, daily: 7 } });
+    assert.ok(Retention.validate(job.retention).length);
+    withConfig([LOCAL_REPO], [job], (dir) => {
+        assert.throws(() => plan(dir, job.id), /unknown retention setting/);
     });
 });

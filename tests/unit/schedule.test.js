@@ -428,8 +428,10 @@ test('rendering is deterministic across calls', () => {
 
 // ---------------------------------------------------------------- renderers
 
-test('renderService always carries the restic partial-success exit code', () => {
-    assert.ok(S.renderService(NIGHTLY).includes('\nSuccessExitStatus=3\n'));
+// The runner already answers 0 when files were unreadable. Its own 3 is a cleanup that
+// failed, and calling that a success hid it from systemctl --failed and OnFailure=.
+test('renderService lets a failed cleanup fail the unit', () => {
+    assert.ok(!S.renderService(NIGHTLY).includes('SuccessExitStatus'));
 });
 
 // Type=oneshot inherits DefaultTimeoutStartSec, which would kill a long backup.
@@ -1231,4 +1233,12 @@ test('the hardening that does not touch the filesystem is still there', () => {
     ['NoNewPrivileges=yes', 'ProtectClock=yes', 'ProtectKernelTunables=yes',
         'RestrictRealtime=yes', 'LockPersonality=yes']
         .forEach((d) => assert.ok(unit.includes(d), 'lost: ' + d));
+});
+
+test('a job name cannot join the next line of its unit file to itself', () => {
+    const sentence = (name) => S.renderService({ id: 'j', name, repo: { id: 'r' }, schedule: { calendar: 'daily' } })
+        .split('\n').filter((l) => l.startsWith('Description='))[0];
+    assert.equal(sentence('C:\\data\\'), 'Description=hangar backup: C:\\data');
+    assert.equal(sentence('\\ \\'), 'Description=hangar backup: j');
+    assert.ok(!sentence('x'.repeat(159) + '\\y').endsWith('\\'), 'cutting the name leaves one at the end');
 });

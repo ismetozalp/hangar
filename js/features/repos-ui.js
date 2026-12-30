@@ -72,7 +72,9 @@
         accountId: { label: 'Account ID', type: 'text' },
         accountKey: { label: 'Account key', type: 'password', secret: true },
         accountName: { label: 'Account name', type: 'text' },
-        projectId: { label: 'Project ID', type: 'text' }
+        projectId: { label: 'Project ID', type: 'text' },
+        keyFile: { label: 'Key file', type: 'text', placeholder: '/etc/hangar/repos/gcs.json',
+            help: 'The JSON key of a service account, as a file on this machine that only root can read.' }
     };
 
     // Display order per kind. Which of these are *mandatory* is not repeated here —
@@ -85,7 +87,7 @@
         s3: ['endpoint', 'bucket', 'prefix', 'accessKeyId', 'secretAccessKey'],
         b2: ['bucket', 'prefix', 'accountId', 'accountKey'],
         azure: ['container', 'prefix', 'accountName', 'accountKey'],
-        gs: ['bucket', 'prefix', 'projectId'],
+        gs: ['bucket', 'prefix', 'projectId', 'keyFile'],
         rclone: ['remote', 'prefix']
     };
 

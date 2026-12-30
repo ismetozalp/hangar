@@ -81,7 +81,9 @@ if cmd == "backup":
     sys.exit(st.get("backup_exit", 0))
 
 if cmd == "snapshots":
-    print(json.dumps(st["snapshots"]))
+    # Of the job under test, unless a test says something else.
+    print(json.dumps([dict({"hostname": os.uname().nodename, "paths": ["/etc"],
+                            "tags": ["hangar-job=nightly"]}, **s) for s in st["snapshots"]]))
     sys.exit(0)
 
 if cmd == "stats":
@@ -234,6 +236,33 @@ function planFor(repo, job) {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 }
+
+// ---------------------------------------------------------- whose snapshots
+
+test('a limit never deletes the snapshots of another job or another machine', () => {
+    const other = (s, more) => Object.assign({}, s, more);
+    const here = os.hostname();
+    const state = { raw: 900, grow: 100, free_per_forget: 1, new_id: '9'.repeat(64), new_time: '2026-08-01T03:00:00+02:00',
+        snapshots: [
+            other(SNAPS[0], { hostname: 'elsewhere' }),
+            other(SNAPS[1], { tags: ['hangar-job=weekly'] }),
+            // No mark, and a little different from what this job stores.
+            other(snap(5, '2026-07-02T04:00:00+02:00'), { tags: null, paths: ['/etc', '/home'] }),
+            other(snap(6, '2026-07-02T05:00:00+02:00'), { tags: ['by-hand'] }),
+            // No mark, and exactly what this job stores: made before there were marks.
+            other(SNAPS[2], { tags: null, hostname: here }),
+            SNAPS[3]
+        ] };
+    withHost(repoWithGuard({ limit: '100 B', minSnapshots: 1 }), JOB, state, (host) => {
+        const r = host.run();
+        assert.equal(r.status, 0, r.stderr);
+        assert.deepEqual(guardForgets(host.calls()).map((a) => a.at(-1)[0]), ['3', '4']);
+        assert.deepEqual(host.repo().snapshots.map((s) => s.id[0]), ['1', '2', '5', '6', '9']);
+        assert.equal(r.state.status, 'size-limit-exceeded');
+        assert.deepEqual([r.state.size_guard.reason, r.state.size_guard.others], ['floor', 4]);
+        assert.match(Guard.describeOutcome(r.state.size_guard), /holds 4 snapshots of other jobs or machines/);
+    });
+});
 
 // ---------------------------------------------------------------- --print-plan
 
@@ -760,7 +789,7 @@ test('a repository with no size guard runs exactly as it did before', () => {
     withHost(LOCAL_REPO, job, { raw: 100 * GB, snapshots: SNAPS }, (host) => {
         const r = host.run();
         assert.equal(r.status, 0, r.stderr);
-        assert.deepEqual(subcommandsOf(host.calls()), ['backup', 'forget']);
+        assert.deepEqual(subcommandsOf(host.calls()), ['backup', 'snapshots', 'forget']);
         assert.equal(r.state.status, 'ok');
         assert.equal('size_guard' in r.state, false);
     });

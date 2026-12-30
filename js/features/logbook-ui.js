@@ -38,7 +38,7 @@
     // user has to reach for.
     const RESTORE_MODES = ['alternate', 'original'];
     const DEFAULT_RESTORE_MODE = 'alternate';
-    const DEFAULT_RESTORE_TARGET = '/var/tmp/hangar-restore';
+    const DEFAULT_RESTORE_TARGET = '';
 
     const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
         'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -420,6 +420,9 @@
                 dest = '';
             } else if (raw.charAt(0) !== '/')
                 problems.push('The restore directory must be an absolute path.');
+            else if (raw.split('/').some((part) => part === '.' || part === '..'))
+                // '/data/..' is '/', and would be written over without the warning below.
+                problems.push('The restore directory must not contain "." or ".." as a folder.');
             else if (dest === '/')
                 warnings.push('Restoring into "/" writes over the original locations, ' +
                     'exactly as an original-location restore would.');

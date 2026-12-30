@@ -1,0 +1,95 @@
+// tests/integration/hangar-run-shared.test.js — several jobs and machines in one repository.
+//
+// The real restic, because what matters is which snapshots are left. A retention policy
+// without a filter thins everything in the repository, whoever made it.
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const HELPER = path.join(__dirname, '..', '..', 'libexec', 'hangar-run');
+const skip = spawnSync('restic', ['version']).status === 0 ? false : 'restic is not installed';
+
+function shared(fn) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hangar-shared-'));
+    const at = (...p) => path.join(dir, ...p);
+    try {
+        for (const d of ['repos', 'jobs', 'a', 'b']) fs.mkdirSync(at(d));
+        for (const d of ['a', 'b']) fs.writeFileSync(at(d, 'file'), d);
+        fs.writeFileSync(at('repos/main.json'), JSON.stringify({ id: 'main', kind: 'local', path: at('repo') }));
+        fs.writeFileSync(at('repos/main.key'), 'pw');
+        const env = Object.assign({}, process.env, { HANGAR_CONF_DIR: dir, HANGAR_STATE_DIR: at('state'),
+            HANGAR_CACHE_DIR: at('cache'), CREDENTIALS_DIRECTORY: '' });
+        delete env.RESTIC_HOST;
+        const restic = (...args) => {
+            const r = spawnSync('restic', ['-r', at('repo'), '--password-file', at('repos/main.key'), '--cache-dir', at('cache')]
+                .concat(args), { env, encoding: 'utf8' });
+            assert.equal(r.status, 0, r.stderr);
+            return r.stdout;
+        };
+        const names = {};
+        let day = 0;
+        fn({ at, env,
+            // One snapshot by hand, a day after the one before, under a name for the test.
+            old(name, ...args) {
+                const out = restic('backup', '--json', '--time', '2026-01-' + String(++day).padStart(2, '0') + ' 03:00:00', ...args);
+                names[JSON.parse(out.trim().split('\n').at(-1)).snapshot_id] = name;
+            },
+            job(id, more) {
+                fs.writeFileSync(at('jobs', id + '.json'), JSON.stringify(Object.assign({ id, repo: 'main', retention: { last: 1 },
+                    sources: [{ id: 's', kind: 'filesystem', paths: [at('a')] }] }, more)));
+            },
+            run(id) {
+                const r = spawnSync(HELPER, [id], { env, encoding: 'utf8' });
+                assert.equal(r.status, 0, r.stderr);
+                names[JSON.parse(fs.readFileSync(at('state', id + '.json'), 'utf8')).snapshot] = id;
+                return r;
+            },
+            left: () => JSON.parse(restic('snapshots', '--json')).map((s) => names[s.id]).sort(),
+            restic });
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+test('a job thins its own snapshots, and nobody else\'s', { skip }, () => shared((r) => {
+    r.restic('init');
+    r.job('nightly');
+    r.job('weekly', { retention: { last: 3 } });
+    for (const n of [1, 2]) r.old('other machine ' + n, '--host', 'elsewhere', '--tag', 'hangar-job=nightly', r.at('a'));
+    for (const n of [1, 2]) r.old('by hand ' + n, '--tag', 'before-the-upgrade', r.at('a'));
+    for (const n of [1, 2]) r.old('other paths ' + n, r.at('a'), r.at('b'));
+    const theirs = r.left();
+    for (let i = 0; i < 2; i++) { r.run('weekly'); r.run('nightly'); }
+    // `weekly` stores the same folder on the same machine and keeps both of its own.
+    assert.deepEqual(r.left(), theirs.concat(['nightly', 'weekly', 'weekly']).sort());
+}));
+
+test('what a job stored before there were marks still ages out by its policy', { skip }, () => shared((r) => {
+    r.restic('init');
+    const tagged = [{ id: 's', kind: 'filesystem', paths: [r.at('a') + '/'], tags: ['home, x'] }];
+    r.job('nightly', { sources: tagged, tags: ['y'], retention: { last: 3 } });
+    for (const n of [1, 2, 3, 4]) r.old('old ' + n, '--tag', 'home,x', '--tag', 'y', r.at('a'));
+    r.old('fewer tags', '--tag', 'home,x', r.at('a'));
+    // Old and new are counted together: three are left, and not three of each.
+    r.run('nightly');
+    assert.deepEqual(r.left(), ['fewer tags', 'nightly', 'old 3', 'old 4']);
+    r.run('nightly'); r.run('nightly');
+    assert.deepEqual(r.left(), ['fewer tags', 'nightly', 'nightly', 'nightly']);
+}));
+
+test('older snapshots that cannot be listed are kept, and the run goes on', { skip }, () => shared((r) => {
+    r.restic('init');
+    r.job('nightly');
+    r.old('old', r.at('a'));
+    // A restic whose dry run answers with something else.
+    fs.mkdirSync(r.at('bin'));
+    const real = spawnSync('sh', ['-c', 'command -v restic'], { encoding: 'utf8' }).stdout.trim();
+    fs.writeFileSync(r.at('bin/restic'), `#!/bin/sh\ncase "$*" in *--dry-run*) echo nonsense; exit 0;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+    r.env.PATH = r.at('bin') + ':' + r.env.PATH;
+    assert.match(r.run('nightly').stderr, /could not apply the retention policy to older snapshots/);
+    assert.deepEqual(r.left(), ['nightly', 'old']);
+}));

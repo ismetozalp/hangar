@@ -75,7 +75,8 @@ const GOOD = {
     b2: { id: 'b2', label: '', bucket: 'hangar', prefix: 'db01', accountId: 'aid', accountKey: 'akey' },
     azure: { id: 'azure', label: '', container: 'hangar', prefix: 'db01',
         accountName: 'acct', accountKey: 'akey' },
-    gs: { id: 'gs', label: '', bucket: 'hangar', prefix: 'db01', projectId: 'proj-1' },
+    gs: { id: 'gs', label: '', bucket: 'hangar', prefix: 'db01', projectId: 'proj-1',
+        keyFile: '/etc/hangar/repos/gcs.json' },
     rclone: { id: 'rclone', label: '', remote: 'gdrive', prefix: 'backups' }
 };
 

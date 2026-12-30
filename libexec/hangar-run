@@ -10,10 +10,11 @@
 # Cockpit already has it.
 #
 # Exit contract:
-#   0  success, or success with unreadable files (restic exit 3) — see NOTE below
+#   0  success, or success with unreadable files (restic's exit 3) — see NOTE below
 #   1  configuration error
 #   2  backup failed
-#   3  retention/prune failed after a successful backup
+#   6  retention/prune failed after a successful backup. It was 3 once, and units that an
+#      earlier version wrote call a 3 a success, so it stayed unseen
 #   4  a hook failed
 # 130  the run was stopped by a signal
 #
@@ -34,9 +35,12 @@ import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
 
 CONF_DIR = os.environ.get("HANGAR_CONF_DIR", "/etc/hangar")
 STATE_DIR = os.environ.get("HANGAR_STATE_DIR", "/var/lib/hangar/state")
@@ -56,6 +60,12 @@ LIBVIRT_XML_DIR = os.environ.get("HANGAR_LIBVIRT_XML_DIR", "/var/lib/hangar/libv
 # backup unit that hangs forever is invisible to the operator in a way a failed
 # one is not. 20s mirrors TIMEOUT_MS in js/core/sources-libvirt.js.
 CMD_TIMEOUT = float(os.environ.get("HANGAR_CMD_TIMEOUT", "20"))
+
+# Steps that change something take as long as the work does. A container gets its own
+# grace period to stop, and a dump reads a whole database. Killing either after 20s
+# would fail the backup of exactly the databases that are large.
+STEP_TIMEOUT = float(os.environ.get("HANGAR_STEP_TIMEOUT", "600"))
+DUMP_TIMEOUT = float(os.environ.get("HANGAR_DUMP_TIMEOUT", "21600"))
 
 # restic exit codes we care about (see docs/CONVENTIONS.md).
 EXIT_READ_ERRORS = 3
@@ -313,8 +323,53 @@ def _join_two(scheme, name, prefix):
     return "%s:%s%s" % (scheme, name, "" if prefix == "" else ":" + prefix)
 
 
+# The login of a URL ends at the last @ before the path. An @ further on is part of the
+# path and says which repository it is, unless what looks like a port is no number: then
+# a password with a slash was not escaped. restic refuses that URL, but it still must
+# not be shown or hashed.
+LOGIN_RE = re.compile(r"\A([^/]*://)(?:[^/?#]*@|[^/?#:@\[]*:[^/?#@]*[^0-9/?#@][^/?#@]*[/?#].*@)", re.DOTALL)
+
+
+# A URL that restic can parse, in its parts. Mirror of ADDRESS_RE in js/core/repos.js.
+# A query or a fragment means nothing to restic, and is where a password with an
+# unescaped ? or # would end up. An unescaped / after digits cannot be told from a port:
+# https://user:12/rest@host is a valid URL for a host called user.
+ADDRESS_RE = re.compile(
+    r"([hH][tT][tT][pP][sS]?://)"
+    r"(?:((?:[A-Za-z0-9._~!$&'()*+,;=@-]|%[0-9A-Fa-f]{2})*)"
+    r"(:(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)?@)?"
+    r"((?:[A-Za-z0-9._\x80-\U0010ffff-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]*)?"
+    r"(?:/(?:[^\x00-\x1f\x7f%?#]|%[0-9A-Fa-f]{2})*)?)")
+
+
+def split_login(repo):
+    """(the address without a login, the login as environment) of a REST or S3 repository.
+
+    restic repeats a URL it cannot parse in its error, with the password in it, and that
+    goes to the journal. So such a URL never reaches restic, and a login travels in the
+    environment.
+    """
+    rest = repo.get("kind") == "rest"
+    if rest:
+        address = str(repo["url"])
+    else:
+        prefix = repo.get("prefix") or ""
+        address = "%s/%s%s" % (repo["endpoint"], repo["bucket"], "" if prefix == "" else "/" + prefix)
+        if "://" not in address:
+            return address, {}
+    m = ADDRESS_RE.fullmatch(address)
+    # surrogateescape: a password can be bytes that are no text.
+    user, password = (urllib.parse.unquote(v or "", errors="surrogateescape") for v in m.group(2, 3)) if m else ("", "")
+    if not m or NUL in user + password:
+        die(1, "the address of the repository is not a valid URL — write special characters "
+               "in a password as % and two digits", repo=str(repo.get("id")))
+    login = {"RESTIC_REST_USERNAME": user, "RESTIC_REST_PASSWORD": password[1:]}
+    # An S3 endpoint has no login, and restic ignores one.
+    return m.group(1) + m.group(4), login if rest and (user or password) else {}
+
+
 def repo_url(repo):
-    """Mirror of HangarRepos.buildUrl in js/core/repos.js.
+    """Mirror of HangarRepos.buildUrl in js/core/repos.js. It never holds a login.
 
     Kept deliberately small and duplicated rather than shelling out to node: this
     helper must work with no Cockpit session present. tests/integration/hangar-run
@@ -332,11 +387,9 @@ def repo_url(repo):
         user = repo.get("user") or ""
         return "sftp:%s%s:%s" % (user + "@" if user else "", repo["host"], repo["path"])
     if kind == "rest":
-        return "rest:%s" % repo["url"]
+        return "rest:%s" % split_login(repo)[0]
     if kind == "s3":
-        prefix = repo.get("prefix") or ""
-        return "s3:%s/%s%s" % (repo["endpoint"], repo["bucket"],
-                               "" if prefix == "" else "/" + prefix)
+        return "s3:%s" % split_login(repo)[0]
     if kind == "b2":
         return _join_two("b2", repo["bucket"], repo.get("prefix"))
     if kind == "azure":
@@ -357,16 +410,21 @@ ENV_FIELDS = {
     "s3": {"accessKeyId": "AWS_ACCESS_KEY_ID", "secretAccessKey": "AWS_SECRET_ACCESS_KEY"},
     "b2": {"accountId": "B2_ACCOUNT_ID", "accountKey": "B2_ACCOUNT_KEY"},
     "azure": {"accountName": "AZURE_ACCOUNT_NAME", "accountKey": "AZURE_ACCOUNT_KEY"},
-    "gs": {"projectId": "GOOGLE_PROJECT_ID"},
+    "gs": {"projectId": "GOOGLE_PROJECT_ID", "keyFile": "GOOGLE_APPLICATION_CREDENTIALS"},
 }
-ENV_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+EXTRA_ENV_FIELDS = {
+    "s3": {"AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_SHARED_CREDENTIALS_FILE"},
+    "azure": {"AZURE_ACCOUNT_SAS", "AZURE_ENDPOINT_SUFFIX"},
+    "gs": {"GOOGLE_ACCESS_TOKEN"},
+}
 
 
 def backend_env(repo):
     """Mirror of HangarRepos.envFor: the credentials restic reads from its environment.
 
-    The form saves its own field names; a hand-written file can carry a
-    `credentials` map of environment names. Both work, and the form's fields win.
+    The selected backend determines which environment names a repository owns.
+    The form's fields override the corresponding entries in a credentials map, and the
+    login in a URL.
     """
     def text(value):
         # Text, or a whole number typed without quotes. Same rules as
@@ -375,15 +433,18 @@ def backend_env(repo):
             value = int(value)
         if isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2 ** 53:
             return str(value)
-        return value if isinstance(value, str) and value.strip(" \t\r\n\f\v") else ""
+        return value if isinstance(value, str) and NUL not in value and value.strip(" \t\r\n\f\v") else ""
 
-    env = {}
+    kind = repo.get("kind")
+    fields = ENV_FIELDS.get(kind, {})
+    allowed = set(fields.values()) | EXTRA_ENV_FIELDS.get(kind, set())
+    env = split_login(repo)[1] if kind == "rest" else {}
     creds = repo.get("credentials")
     if isinstance(creds, dict):
         for name, value in creds.items():
-            if ENV_NAME_RE.fullmatch(name) and text(value):
+            if name in allowed and text(value):
                 env[name] = text(value)
-    for field, name in ENV_FIELDS.get(repo.get("kind", "local"), {}).items():
+    for field, name in fields.items():
         if text(repo.get(field)):
             env[name] = text(repo[field])
     return env
@@ -489,13 +550,19 @@ def last_line(text):
     return lines[-1] if lines else ""
 
 
-def step(sid, argv, capture=None):
+def step(sid, argv, capture=None, until_off=None, timeout=None):
     """One pre- or post-backup command.
 
     `capture` names a file that the command's stdout is written to — that is how
     `virsh dumpxml` becomes a file restic can back up without a shell redirect.
+    `until_off` is a command that prints the state of a domain: the step is done
+    when that is "shut off". `timeout` is for a step that may take longer than a query.
     """
-    return {"source": sid, "argv": list(argv), "capture": capture}
+    st = {"source": sid, "argv": list(argv), "capture": capture,
+          "timeout": CMD_TIMEOUT if timeout is None else timeout}
+    if until_off:
+        st["until_off"] = list(until_off)
+    return st
 
 
 def run_capture(argv, env=None):
@@ -723,8 +790,8 @@ def container_source(src, sid):
 
     flags = restic_flags(src, sid)
 
-    def rt(rest):
-        return step(sid, as_user(user, [runtime] + rest))
+    def rt(rest, timeout=STEP_TIMEOUT):
+        return step(sid, as_user(user, [runtime] + rest), timeout=timeout)
 
     pre, post = [], []
     if mode == "pause":
@@ -738,7 +805,7 @@ def container_source(src, sid):
         # ("pg_dump db | gzip > /backup/db.sql.gz"), writing into one of the
         # volumes being backed up. Nothing is changed outside the container, so
         # there is nothing to undo afterwards.
-        pre = [rt(["exec", c, "sh", "-c", command]) for c in containers]
+        pre = [rt(["exec", c, "sh", "-c", command], DUMP_TIMEOUT) for c in containers]
 
     return {
         "id": sid, "kind": "container", "runtime": runtime, "user": user,
@@ -862,11 +929,12 @@ def libvirt_source(src, sid):
 
     post = []
     if quiesce == "agent":
-        pre.extend(step(sid, virsh_argv(uri, ["domfsfreeze", d])) for d in domains)
-        post = [step(sid, virsh_argv(uri, ["domfsthaw", d])) for d in reversed(domains)]
+        pre.extend(step(sid, virsh_argv(uri, ["domfsfreeze", d]), timeout=STEP_TIMEOUT) for d in domains)
+        post = [step(sid, virsh_argv(uri, ["domfsthaw", d]), timeout=STEP_TIMEOUT) for d in reversed(domains)]
     elif quiesce == "shutdown":
-        pre.extend(step(sid, virsh_argv(uri, ["shutdown", d])) for d in domains)
-        post = [step(sid, virsh_argv(uri, ["start", d])) for d in reversed(domains)]
+        pre.extend(step(sid, virsh_argv(uri, ["shutdown", d]),
+                        until_off=virsh_argv(uri, ["domstate", d])) for d in domains)
+        post = [step(sid, virsh_argv(uri, ["start", d]), timeout=STEP_TIMEOUT) for d in reversed(domains)]
 
     flags = restic_flags(src, sid)
 
@@ -905,11 +973,42 @@ def build_sources(sources):
     return out
 
 
+# Mirror of ALIASES in js/core/retention.js. The page accepts both spellings.
+RETENTION_ALIASES = {
+    "keepLast": "last", "keepHourly": "hourly", "keepDaily": "daily", "keepWeekly": "weekly",
+    "keepMonthly": "monthly", "keepYearly": "yearly", "keepWithin": "within", "keepTag": "tags", "tag": "tags",
+}
+RETENTION_KEYS = ("last", "hourly", "daily", "weekly", "monthly", "yearly", "within", "tags")
+
+
+def normalize_retention(policy):
+    """Mirror of split() in js/core/retention.js: every setting under its short name.
+
+    A setting that is not understood is never passed over. The rest of the policy
+    would then delete exactly the snapshots that setting was there to keep.
+    """
+    norm = {key: policy[key] for key in RETENTION_KEYS if key in policy}
+    for key, value in policy.items():
+        if key in RETENTION_KEYS:
+            continue
+        name = RETENTION_ALIASES.get(key)
+        if not name:
+            die(1, "unknown retention setting — refusing to prune", setting=str(key))
+        norm.setdefault(name, value)
+    if isinstance(norm.get("within"), str):
+        norm["within"] = norm["within"].strip()
+    if isinstance(norm.get("tags"), str):
+        norm["tags"] = [norm["tags"]]
+    norm["tags"] = [t for t in (s.strip() for s in str_list(norm.get("tags"), "retention.tags", "-")) if t]
+    return norm
+
+
 def retention_args(policy):
     if not policy:
         return []
     if not isinstance(policy, dict):
         die(1, "retention policy must be an object", retention=str(policy))
+    policy = normalize_retention(policy)
     args = []
     for key, flag in (
         ("last", "--keep-last"),
@@ -920,17 +1019,59 @@ def retention_args(policy):
         ("yearly", "--keep-yearly"),
     ):
         val = policy.get(key)
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)      # 7.0 is 7 to the page, and an error to restic
         if val:
             args.extend([flag, str(val)])
     if policy.get("within"):
         args.extend(["--keep-within", str(policy["within"])])
-    for tag in str_list(policy.get("tags"), "retention.tags", "-"):
+    for tag in policy["tags"]:
         args.extend(["--keep-tag", tag])
     if not args:
         # A policy that keeps nothing would delete every snapshot. Refuse loudly.
         die(1, "retention policy would keep no snapshots — refusing to prune")
     args.extend(["--group-by", "host,paths"])
     return args
+
+
+# ---- whose snapshots --------------------------------------------------------
+#
+# A repository can hold the backups of several jobs and several machines, and a policy
+# or a size limit of one job says nothing about the others. So every snapshot carries
+# the mark of its job, and this helper only ever removes snapshots of its own job on
+# this machine.
+
+# Must match JOB_TAG in js/core/retention.js.
+JOB_TAG = "hangar-job="
+
+
+def this_host():
+    """The host name restic puts into a snapshot."""
+    return os.environ.get("RESTIC_HOST") or socket.gethostname()
+
+
+def flag_values(argv, flag):
+    return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
+
+
+def ownership(job_id, paths, flags):
+    """What identifies the snapshots of this job. `flags` holds the user's own tags."""
+    tags = {t.strip() for value in flag_values(flags, "--tag") for t in value.split(",")}
+    return {"host": this_host(), "tag": JOB_TAG + job_id,
+            "paths": sorted({os.path.normpath(p) for p in paths}), "tags": sorted(tags - {""})}
+
+
+def is_marked(snapshot, own):
+    return snapshot.get("hostname") == own["host"] and own["tag"] in (snapshot.get("tags") or [])
+
+
+def is_unmarked_own(snapshot, own):
+    """A snapshot this job made before there were marks: the same machine, exactly the
+    same paths, exactly the same tags. Anything less certain is not ours to remove."""
+    tags = snapshot.get("tags") or []
+    return snapshot.get("hostname") == own["host"] and \
+        not any(str(t).startswith(JOB_TAG) for t in tags) and \
+        sorted(set(tags)) == own["tags"] and sorted(set(snapshot.get("paths") or [])) == own["paths"]
 
 
 # ---- the size guard ---------------------------------------------------------
@@ -1384,21 +1525,33 @@ def build_plan(job, repo):
     base = ["restic", "-r", url, "--password-file", pwfile,
             "--cache-dir", RESTIC_CACHE_DIR]
 
-    backup = base + ["backup", "--json"] + flags + paths
     for tag in str_list(job.get("tags"), "tags", job.get("id")):
-        backup.extend(["--tag", tag])
+        flags.extend(["--tag", tag])
+    own = ownership(job["id"], paths, flags)
+    backup = base + ["backup", "--json", "--host", own["host"], "--tag", own["tag"]] + flags + ["--"] + paths
 
     plan = {
         "backup": backup, "forget": None, "guard": None, "env": backend_env(repo),
         "sources": sources, "pre": pre, "post": post, "warnings": warnings,
     }
+    plan.update(own=own, unmarked=None)
     ret = retention_args(job.get("retention"))
     if ret:
         # One command, not two. `forget` takes an EXCLUSIVE lock of its own —
         # measured, after splitting it from --prune on the assumption that it
         # did not — so separating them only creates a second operation that can
         # be blocked by the same thing.
-        plan["forget"] = base + ["forget", "--json", "--prune"] + ret
+        plan["forget"] = base + ["forget", "--json", "--prune", "--host", own["host"],
+                                 "--tag", own["tag"]] + ret
+        # The older snapshots of this job, see forget_unmarked().
+        select = ["--host", own["host"], "--tag", own["tag"], "--tag", ",".join(own["tags"])]
+        for path in own["paths"]:
+            select += ["--path", path]
+        plan["unmarked"] = {
+            "snapshots": base + ["snapshots", "--json", "--host", own["host"]],
+            "select": base + ["--no-lock", "forget", "--dry-run", "--json"] + select + ret,
+            "forget": base + ["forget", "--json", "--prune"],
+        }
 
     guard = guard_config(repo, warnings)
     if guard:
@@ -1419,6 +1572,9 @@ def build_plan(job, repo):
     check_argv(plan["backup"], "backup")
     if plan["forget"]:
         check_argv(plan["forget"], "forget")
+    if plan["unmarked"]:
+        for key in ("snapshots", "select", "forget"):
+            check_argv(plan["unmarked"][key], "unmarked-" + key)
     if plan["guard"]:
         for key in ("stats", "snapshots", "forget"):
             check_argv(plan["guard"][key], "guard-" + key)
@@ -1464,19 +1620,19 @@ def run_step(st, env):
     Steps are argv vectors, never shell strings — every element came from a
     validated name or from a path the runtime itself reported.
     """
-    argv, capture = st["argv"], st.get("capture")
+    argv, capture, timeout = st["argv"], st.get("capture"), st.get("timeout", CMD_TIMEOUT)
     log("info", "running source step", source=st.get("source"), argv=argv, capture=capture)
     try:
         if capture:
             os.makedirs(os.path.dirname(capture), mode=0o750, exist_ok=True)
             with open(capture, "w", encoding="utf-8") as fh:
                 res = subprocess.run(argv, env=env, stdout=fh, stderr=subprocess.PIPE,
-                                     text=True, timeout=CMD_TIMEOUT)
+                                     text=True, timeout=timeout)
         else:
             res = subprocess.run(argv, env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True, timeout=CMD_TIMEOUT)
+                                 stderr=subprocess.PIPE, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        return 124, "no answer within %gs" % CMD_TIMEOUT
+        return 124, "not finished within %gs" % timeout
     except FileNotFoundError:
         return 127, "%s: command not found" % argv[0]
     except OSError as e:
@@ -1488,7 +1644,32 @@ def run_step(st, env):
         return 126, str(e)
     if res.returncode != 0:
         return res.returncode, last_line(res.stderr)
+    if st.get("until_off"):
+        return wait_until_off(st["until_off"], env)
     return 0, ""
+
+
+# How long a guest may take to shut down before the backup is given up.
+SHUTDOWN_WAIT = float(os.environ.get("HANGAR_SHUTDOWN_WAIT", "600"))
+
+
+def wait_until_off(argv, env):
+    """Wait until a domain is off; return (exit code, message).
+
+    `virsh shutdown` only asks the guest and answers at once. Without waiting, the
+    disks would be copied while the guest still writes to them, and `virsh start`
+    could come before the guest is off, and leave it off.
+    """
+    deadline = time.monotonic() + SHUTDOWN_WAIT
+    while True:
+        code, out, err = run_capture(argv, dict(env, LC_ALL="C"))
+        if code != 0:
+            return code, last_line(err)
+        if out.strip() == "shut off":
+            return 0, ""
+        if time.monotonic() >= deadline:
+            return 124, "the domain did not shut down within %gs" % SHUTDOWN_WAIT
+        time.sleep(1)
 
 
 def run_pre_steps(steps, env):
@@ -1703,10 +1884,16 @@ def stream_restic(argv, env, label):
     new ones between releases and a backup must not fail because we did not
     recognise a progress message.
     """
+    # Keep stdout streaming while stderr can always drain to a private file.
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr:
+        return stream_restic_output(argv, env, label, stderr)
+
+
+def stream_restic_output(argv, env, label, stderr):
     log("info", "starting %s" % label)
     try:
         proc = subprocess.Popen(
-            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            argv, env=env, stdout=subprocess.PIPE, stderr=stderr,
             text=True, bufsize=1,
         )
     except (OSError, ValueError) as e:
@@ -1766,8 +1953,9 @@ def stream_restic(argv, env, label):
         stop_restic(proc)
         raise
 
-    stderr_text = proc.stderr.read() or ""
     proc.wait()
+    stderr.seek(0)
+    stderr_text = stderr.read()
     code = proc.returncode
 
     for eline in stderr_text.splitlines():
@@ -1779,7 +1967,7 @@ def stream_restic(argv, env, label):
         except json.JSONDecodeError:
             log("warning", "restic stderr", text=eline)
             continue
-        if emsg.get("message_type") == "exit_error":
+        if isinstance(emsg, dict) and emsg.get("message_type") == "exit_error":
             log("error", "restic exit_error",
                 code=emsg.get("code"), error=emsg.get("message"))
 
@@ -1812,8 +2000,7 @@ def run_reader(argv, env):
     try:
         out, err = proc.communicate()
     except BaseException:
-        proc.kill()
-        proc.wait()
+        stop_restic(proc)
         raise
     return proc.returncode, out or "", err or ""
 
@@ -1913,6 +2100,40 @@ def remember_repo_size(repo_id, size, snapshots):
         return False
 
 
+def forget_unmarked(unmarked, own, env, repo_id):
+    """Apply the policy to what this job stored before its snapshots had a mark.
+
+    Return (exit code, stderr) of the removal. `restic forget` cannot be told "exactly
+    these paths and no mark", so restic chooses in a dry run over the old and the new
+    snapshots together, and only what is certainly ours is then removed by its id. A
+    list that cannot be read removes nothing.
+    """
+    if not unmarked:
+        return 0, ""
+    snapshots = list_snapshots(unmarked, env)
+    if snapshots is None:
+        return 0, ""
+    ours = {s["id"] for s in snapshots if is_unmarked_own(s, own) and isinstance(s.get("id"), str)}
+    others = sum(1 for s in snapshots if s.get("id") not in ours and
+                 not any(str(t).startswith(JOB_TAG) for t in s.get("tags") or []))
+    if others:
+        log("info", "snapshots of this machine that no job of hangar can claim are left alone", count=others)
+    if not ours:
+        return 0, ""
+    code, out, err = run_reader(unmarked["select"], env)
+    groups = json_document(out)
+    if code != 0 or not isinstance(groups, list):
+        log("warning", "could not apply the retention policy to older snapshots",
+            exit_code=code, error=last_line(err))
+        return 0, ""
+    gone = [s["id"] for g in groups if isinstance(g, dict) for s in g.get("remove") or [] if s.get("id") in ours]
+    if not gone:
+        return 0, ""
+    log("info", "applying the retention policy to older snapshots of this job", removing=len(gone))
+    code, _summary, _errors, stderr = forget_with_lock_retry(unmarked["forget"] + gone, env, repo_id)
+    return code, stderr
+
+
 def list_snapshots(guard, env):
     """Every snapshot in the repository, or None when the list could not be read.
 
@@ -1921,7 +2142,7 @@ def list_snapshots(guard, env):
     """
     code, out, err = run_reader(guard["snapshots"], env)
     if code != 0:
-        log("warning", "could not list snapshots for the size guard",
+        log("warning", "could not list the snapshots",
             exit_code=code, error=last_line(err))
         return None
     doc = json_document(out)
@@ -1956,8 +2177,12 @@ def guard_stop(reason, remaining, error):
     return out
 
 
-def run_size_guard(guard, env, repo_id=None):
+def run_size_guard(guard, env, own, repo_id=None):
     """Keep the repository under its size limit; return the record, or None.
+
+    The size is that of the whole repository, but only snapshots of this job are ever
+    forgotten and counted for the floor. What others keep there is not ours to delete,
+    so a repository they have filled stays over its limit, and that is reported.
 
     The shape is forced by deduplication: forget the oldest -> prune -> measure ->
     ask again. How much a forget frees cannot be known before it is done, so the
@@ -1982,6 +2207,7 @@ def run_size_guard(guard, env, repo_id=None):
     # would die with a NameError instead of reporting the interruption.
     snapshot_count = None
     iterations = 0
+    others = None
     forgotten = []
     stopped_by = None
 
@@ -2008,11 +2234,13 @@ def run_size_guard(guard, env, repo_id=None):
                     outcome = guard_stop("unknown-size", guard_over_by(current, limit),
                                          "the snapshots could not be listed")
                     break
+                mine = [s for s in snapshots if is_marked(s, own) or is_unmarked_own(s, own)]
+                others = len(snapshots) - len(mine)
 
                 outcome = plan_trim({
                     "currentBytes": current,
                     "limitBytes": limit,
-                    "snapshots": snapshots,
+                    "snapshots": mine,
                     "minSnapshots": guard["minSnapshots"],
                     "iterations": iterations,
                     "maxIterations": guard["maxIterations"],
@@ -2065,6 +2293,8 @@ def run_size_guard(guard, env, repo_id=None):
         "max_iterations": guard["maxIterations"],
         "seconds": round(time.time() - started, 3),
     }
+    if others:
+        record["others"] = others
     if outcome.get("error"):
         record["error"] = outcome["error"]
     if stopped_by is not None:
@@ -2084,7 +2314,7 @@ def run_size_guard(guard, env, repo_id=None):
         log("warning", "the repository is still %s over its size limit" % format_size(remaining),
             reason=record["reason"], action=record["action"], limit=guard["limit"],
             size=format_size(current), over_bytes=remaining,
-            deleted=len(forgotten), passes=iterations,
+            deleted=len(forgotten), passes=iterations, snapshots_of_others=others or 0,
             min_snapshots=guard["minSnapshots"], max_iterations=guard["maxIterations"],
             error=record.get("error"))
     elif forgotten:
@@ -2105,7 +2335,7 @@ def repository_identity(repo_id, url):
     The login is removed before hashing: the state file is readable by everyone,
     and a hash of a weak password can be guessed.
     """
-    url = re.sub(r"://.*@", "://", url)
+    url = LOGIN_RE.sub(r"\1", url)
     return "%s:%s" % (repo_id, hashlib.sha256(url.encode("utf-8")).hexdigest())
 
 
@@ -2196,7 +2426,10 @@ def run_job(argv, run):
     repo = read_json(os.path.join(CONF_DIR, "repos", "%s.json" % repo_id))
     if not isinstance(repo, dict):
         die(1, "repository file is not an object", repo=repo_id)
-    repo.setdefault("id", repo_id)
+    # The names of the files, whatever stands in them: one leads to the password file,
+    # the other marks the snapshots.
+    repo["id"] = repo_id
+    job["id"] = job_id
 
     plan = build_plan(job, repo)
 
@@ -2210,8 +2443,8 @@ def run_job(argv, run):
         sys.stdout.write("\n")
         return 0
 
-    env = dict(os.environ)
-    env.update(plan["env"])
+    hook_env = dict(os.environ)
+    env = {**hook_env, **plan["env"]}
 
     started = time.time()
     repository = repository_identity(repo_id, repo_url(repo))
@@ -2227,7 +2460,7 @@ def run_job(argv, run):
     # Before the pre hook: a dump can take long, and a run stopped then must be
     # recorded as stopped.
     install_signal_handlers()
-    run_hook("pre", hooks.get("pre"), env)
+    run_hook("pre", hooks.get("pre"), hook_env)
 
     # try/finally, not sequence: whether the pre steps fail, the backup fails or
     # restic is killed outright, the containers still have to be started again
@@ -2236,7 +2469,7 @@ def run_job(argv, run):
     interrupted = None
     stopped_in_cleanup = None
     try:
-        run_pre_steps(plan["pre"], env)
+        run_pre_steps(plan["pre"], hook_env)
         code, summary, errors, stderr_text = stream_restic(plan["backup"], env, "backup")
     except Interrupted as e:
         # Folded into restic's own "cancelled" code rather than a new exit status:
@@ -2245,7 +2478,7 @@ def run_job(argv, run):
         interrupted = e
         code, summary, errors, stderr_text = EXIT_CANCELLED, None, [], ""
     finally:
-        post_failures, stopped_in_cleanup = run_post_steps(plan["post"], env)
+        post_failures, stopped_in_cleanup = run_post_steps(plan["post"], hook_env)
 
     kind = classify_run(code, stderr_text)
 
@@ -2294,7 +2527,9 @@ def run_job(argv, run):
         raise stopped_in_cleanup
 
     if plan["forget"]:
-        fcode, _fsummary, _ferrors, fstderr = forget_with_lock_retry(plan["forget"], env, repo_id)
+        fcode, fstderr = forget_unmarked(plan["unmarked"], plan["own"], env, repo_id)
+        if fcode == 0:
+            fcode, _fsummary, _ferrors, fstderr = forget_with_lock_retry(plan["forget"], env, repo_id)
         if fcode == EXIT_CANCELLED:
             raise Interrupted(None)     # restic got the signal and we did not
         if fcode != 0:
@@ -2306,14 +2541,14 @@ def run_job(argv, run):
             record["prune_kind"] = classify_run(fcode, fstderr)
             run["post"] = True
             write_state(job_id, record)
-            run_hook("post", hooks.get("post"), env)
-            die(3, "retention/prune failed after a successful backup", exit_code=fcode)
+            run_hook("post", hooks.get("post"), hook_env)
+            die(6, "retention/prune failed after a successful backup", exit_code=fcode)
 
     # After the retention forget, deliberately: retention is the policy the user
     # asked for, and the guard only exists to catch what that policy did not keep
     # small enough. Running it first would delete snapshots retention would have
     # removed for free.
-    guard_record = run_size_guard(plan.get("guard"), env, repo_id)
+    guard_record = run_size_guard(plan.get("guard"), env, plan["own"], repo_id)
     if guard_record:
         record["size_guard"] = guard_record
         if "interrupted" in guard_record:
@@ -2332,7 +2567,7 @@ def run_job(argv, run):
     # hook that fails is added to it in main().
     run["post"] = True
     write_state(job_id, record)
-    run_hook("post", hooks.get("post"), env)
+    run_hook("post", hooks.get("post"), hook_env)
     if post_failures:
         # The snapshot is written and recorded, so this is not a backup failure —
         # but a container that did not come back up must not be reported as a

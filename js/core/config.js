@@ -154,10 +154,10 @@
         }
     }
 
-    // Directory modes, mirroring `make install`. repos/ is 0700 because it holds
-    // repository passwords alongside the definitions; the rest is world-readable
-    // configuration.
-    const DIR_MODE = { [CONF_DIR + '/repos']: '0700' };
+    // Directory modes, mirroring `make install`. repos/ holds repository passwords
+    // alongside the definitions, and a job can hold one in a hook or a dump command.
+    // Only root reads either. The rest is world-readable configuration.
+    const DIR_MODE = { [CONF_DIR + '/repos']: '0700', [CONF_DIR + '/jobs']: '0700' };
 
     function dirModeFor(dir) {
         return Object.prototype.hasOwnProperty.call(DIR_MODE, dir) ? DIR_MODE[dir] : '0755';
