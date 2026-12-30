@@ -1318,7 +1318,8 @@ identity = runpy.run_path(sys.argv[1])["repository_identity"]
 print(json.dumps([identity("main", u) for u in json.loads(sys.argv[2])]))`;
     const ids = (urls) => JSON.parse(execFileSync('python3', ['-c', script, HELPER, JSON.stringify(urls)], { encoding: 'utf8' }));
     const different = ids(['rest:https://a.example/x@1/', 'rest:https://b.example/x@1/', 'rest:https://b.example/y@1/',
-        'rest:https://[fd00::1]:8000/x@1/', 'rest:https://[fd00::2]:8000/x@1/', 'rest:https://b.example:8000/x@1/', 'rest:https://1/']);
+        'rest:https://[fd00::1]:8000/x@1/', 'rest:https://[fd00::2]:8000/x@1/', 'rest:https://b.example:8000/x@1/', 'rest:https://1/',
+        'rest:https://b.example/x://y@1/', 'rest:https://b.example/x://z@1/', '/mnt/x://y@1', '/mnt/x://1']);
     assert.equal(new Set(different).size, different.length);
     const same = ids(['rest:https://b.example:8000/x@1/', 'rest:https://me@b.example:8000/x@1/', 'rest:https://me:p@ss@b.example:8000/x@1/']);
     assert.equal(new Set(same).size, 1);

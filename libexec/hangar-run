@@ -326,7 +326,7 @@ def _join_two(scheme, name, prefix):
 # path and says which repository it is, unless what looks like a port is no number: then
 # a password with a slash was not escaped. restic refuses that URL, but it still must
 # not be shown or hashed.
-LOGIN_RE = re.compile(r"://(?:[^/?#]*@|[^/?#:@\[]*:[^/?#@]*[^0-9/?#@][^/?#@]*[/?#].*@)")
+LOGIN_RE = re.compile(r"\A([^/]*://)(?:[^/?#]*@|[^/?#:@\[]*:[^/?#@]*[^0-9/?#@][^/?#@]*[/?#].*@)", re.DOTALL)
 
 
 def repo_url(repo):
@@ -1553,7 +1553,7 @@ def without_passwords(plan):
         if isinstance(value, dict):
             return {key: shown(v) for key, v in value.items()}
         if isinstance(value, list) and value[:2] == ["restic", "-r"]:
-            return value[:2] + [LOGIN_RE.sub("://***@", value[2])] + value[3:]
+            return value[:2] + [LOGIN_RE.sub(r"\1***@", value[2])] + value[3:]
         return value
     return {key: shown(value) for key, value in plan.items()}
 
@@ -2308,7 +2308,7 @@ def repository_identity(repo_id, url):
     The login is removed before hashing: the state file is readable by everyone,
     and a hash of a weak password can be guessed.
     """
-    url = LOGIN_RE.sub("://", url)
+    url = LOGIN_RE.sub(r"\1", url)
     return "%s:%s" % (repo_id, hashlib.sha256(url.encode("utf-8")).hexdigest())
 
 
