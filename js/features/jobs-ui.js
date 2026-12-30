@@ -1005,7 +1005,8 @@
         if (!isObj(state)) return { tone: 'idle', text: 'Never run' };
         switch (str(state.status)) {
         case 'ok':
-            return { tone: 'ok', text: 'Succeeded' };
+            return state.same_name ? { tone: 'partial', text: 'Backed up, but another machine has the same name' }
+                : { tone: 'ok', text: 'Succeeded' };
         case 'partial':
             return {
                 tone: 'partial',

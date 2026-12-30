@@ -126,3 +126,34 @@ test('older snapshots that cannot be listed are kept, and the run goes on', { sk
     assert.match(r.run('nightly').stderr, /could not apply the retention policy to older snapshots/);
     assert.deepEqual(r.left(), ['nightly', 'old']);
 }));
+
+test('two machines of one name are told apart, and a machine that was set up again is not a second one', { skip }, () => shared((r) => {
+    r.restic('init');
+    r.job('nightly', { retention: { last: 9 } });
+    // Each has its own id and its own memory of the last run.
+    const on = (machine) => {
+        fs.writeFileSync(r.at('id-' + machine), machine.repeat(32) + '\n');
+        Object.assign(r.env, { HANGAR_MACHINE_ID_FILE: r.at('id-' + machine), HANGAR_STATE_DIR: r.at('state-' + machine) });
+        const run = spawnSync(HELPER, ['nightly'], { env: r.env, encoding: 'utf8' });
+        assert.equal(run.status, 0, run.stderr);
+        const state = JSON.parse(fs.readFileSync(r.at('state-' + machine, 'nightly.json'), 'utf8'));
+        assert.equal(/another machine with the same host name/.test(run.stderr), !!state.same_name);
+        assert.equal(state.status, 'ok');
+        return state.same_name;
+    };
+    assert.deepEqual([on('a'), on('a')], [undefined, undefined], 'alone');
+    // Set up again: only older snapshots are from "the other".
+    assert.deepEqual([on('b'), on('b')], [undefined, undefined], 'set up again');
+    // The first is still there after all.
+    assert.equal(on('a'), os.hostname());
+    assert.equal(on('b'), os.hostname());
+    assert.equal(on('b'), undefined, 'nothing new from the other');
+    const tags = JSON.parse(r.restic('snapshots', '--json')).map((s) => s.tags.find((t) => t.startsWith('hangar-machine=')));
+    assert.equal(new Set(tags).size, 2);
+    assert.ok(tags.every((t) => /^hangar-machine=[0-9a-f]{12}$/.test(t)));
+    // Without an id nothing is claimed.
+    fs.writeFileSync(r.at('id-c'), 'uninitialized\n');
+    Object.assign(r.env, { HANGAR_MACHINE_ID_FILE: r.at('id-c') });
+    const plan = JSON.parse(spawnSync(HELPER, ['nightly', '--print-plan'], { env: r.env, encoding: 'utf8' }).stdout);
+    assert.ok(!plan.backup.some((a) => a.startsWith('hangar-machine=')));
+}));

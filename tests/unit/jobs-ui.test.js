@@ -1556,6 +1556,12 @@ test('an unrecognised kind degrades to plain Failed, never to the raw enum', () 
     assert.equal(lastResultLabel({ status: 'failed', kind: 'toString' }).text, 'Failed');
 });
 
+test('lastResultLabel warns about another machine of the same name', () => {
+    assert.deepEqual(lastResultLabel({ status: 'ok', same_name: 'debian' }),
+        { tone: 'partial', text: 'Backed up, but another machine has the same name' });
+    assert.equal(lastResultLabel({ status: 'ok' }).tone, 'ok');
+});
+
 test('lastResultLabel survives a state object built by a hostile writer', () => {
     assert.doesNotThrow(() => lastResultLabel({ status: 'failed', kind: Object.create(null) }));
     assert.equal(lastResultLabel({ status: 'failed', kind: Object.create(null) }).text, 'Failed');

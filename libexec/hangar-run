@@ -1081,10 +1081,27 @@ def retention_args(policy):
 # Must match JOB_TAG in js/core/retention.js.
 JOB_TAG = "hangar-job="
 
+# Two machines can have the same host name, and only this tells their snapshots apart.
+MACHINE_TAG = "hangar-machine="
+MACHINE_ID_FILE = os.environ.get("HANGAR_MACHINE_ID_FILE", "/etc/machine-id")
+
 
 def this_host():
     """The host name restic puts into a snapshot."""
     return os.environ.get("RESTIC_HOST") or socket.gethostname()
+
+
+def machine_tag():
+    """A tag for this very machine, or None. Hashed, because machine-id(5) asks not to
+    show the id itself to anyone else."""
+    try:
+        with open(MACHINE_ID_FILE, encoding="ascii") as fh:
+            machine = fh.read().strip()
+    except (OSError, ValueError):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{32}", machine):
+        return None
+    return MACHINE_TAG + hashlib.sha256(("hangar\0" + machine).encode("ascii")).hexdigest()[:12]
 
 
 def flag_values(argv, flag):
@@ -1110,12 +1127,20 @@ def alone_in(repo_id, job_id):
 def ownership(job_id, paths, flags, alone):
     """What identifies the snapshots of this job. `flags` holds the user's own tags."""
     tags = {t.strip() for value in flag_values(flags, "--tag") for t in value.split(",")}
-    return {"host": this_host(), "tag": JOB_TAG + job_id, "alone": alone,
+    return {"host": this_host(), "tag": JOB_TAG + job_id, "machine": machine_tag(), "alone": alone,
             "paths": sorted({os.path.normpath(p) for p in paths}), "tags": sorted(tags - {""})}
 
 
 def is_marked(snapshot, own):
     return snapshot.get("hostname") == own["host"] and own["tag"] in (snapshot.get("tags") or [])
+
+
+def is_from_twin(snapshot, own, since):
+    """Whether another machine of the same name stored this for a job of the same id,
+    after this job last ran. A machine that was set up again has only older ones."""
+    made = snapshot_time_ms(snapshot)
+    return is_marked(snapshot, own) and made is not None and made > since * 1000 and \
+        any(str(t).startswith(MACHINE_TAG) and t != own["machine"] for t in snapshot["tags"])
 
 
 def is_unmarked_own(snapshot, own):
@@ -1591,7 +1616,8 @@ def build_plan(job, repo):
     for tag in str_list(job.get("tags"), "tags", job.get("id")):
         flags.extend(["--tag", tag])
     own = ownership(job["id"], paths, flags, alone_in(repo["id"], job["id"]))
-    backup = base + ["backup", "--json", "--host", own["host"], "--tag", own["tag"]] + flags + ["--"] + paths
+    backup = base + ["backup", "--json", "--host", own["host"], "--tag", own["tag"]] + \
+        (["--tag", own["machine"]] if own["machine"] else []) + flags + ["--"] + paths
 
     plan = {
         "backup": backup, "forget": None, "guard": None, "check": None, "env": backend_env(repo),
@@ -2175,7 +2201,7 @@ def remember_repo_size(repo_id, size, snapshots):
         return False
 
 
-def forget_unmarked(unmarked, own, env, repo_id):
+def forget_unmarked(unmarked, own, env, repo_id, snapshots):
     """Apply the policy to what this job stored before its snapshots had a mark.
 
     Return (exit code, stderr) of the removal. `restic forget` cannot be told which paths
@@ -2184,10 +2210,7 @@ def forget_unmarked(unmarked, own, env, repo_id):
     their paths, so the policy keeps its number of each set of folders. A list that cannot
     be read removes nothing.
     """
-    if not unmarked:
-        return 0, ""
-    snapshots = list_snapshots(unmarked, env)
-    if snapshots is None:
+    if not unmarked or snapshots is None:
         return 0, ""
     ours = {s["id"] for s in snapshots if is_unmarked_own(s, own) and isinstance(s.get("id"), str)}
     others = sum(1 for s in snapshots if s.get("id") not in ours and
@@ -2697,8 +2720,8 @@ def run_job(argv, run):
     started = time.time()
     repository = repository_identity(repo_id, repo_url(repo))
     run["job"] = job_id
-    last_complete = read_previous(
-        os.path.join(STATE_DIR, "%s.json" % job_id)).get("last_complete")
+    previous = read_previous(os.path.join(STATE_DIR, "%s.json" % job_id))
+    last_complete = previous.get("last_complete")
     run["failure"] = {"job": job_id, "started": started, "repository": repository,
                       "last_complete": last_complete}
     hooks = job.get("hooks") or {}
@@ -2775,7 +2798,13 @@ def run_job(argv, run):
         raise stopped_in_cleanup
 
     if plan["forget"]:
-        fcode, fstderr = forget_unmarked(plan["unmarked"], plan["own"], env, repo_id)
+        snapshots = list_snapshots(plan["unmarked"], env)
+        since, own = previous.get("started"), plan["own"]
+        if own["machine"] and is_number(since) and any(is_from_twin(s, own, since) for s in snapshots or []):
+            record["same_name"] = own["host"]
+            log("warning", "another machine with the same host name has a job with the same id in this "
+                "repository, so each removes snapshots of the other", host=own["host"], job=job_id)
+        fcode, fstderr = forget_unmarked(plan["unmarked"], own, env, repo_id, snapshots)
         if fcode == 0:
             fcode, _fsummary, _ferrors, fstderr = forget_with_lock_retry(plan["forget"], env, repo_id)
         if fcode == EXIT_CANCELLED:

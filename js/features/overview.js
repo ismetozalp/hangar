@@ -378,6 +378,11 @@
 
         switch (s.status) {
         case 'ok':
+            if (s.same_name)
+                return out(STATUS.PARTIAL, 'Backed up, but another machine has the same name',
+                    'Another machine called "' + text(s.same_name) + '" has a job with the same id in this ' +
+                    'repository, so each of them removes snapshots of the other. Give one of the machines ' +
+                    'another host name, or let it use a repository of its own.', null);
             return out(STATUS.OK, 'Succeeded', okDetail(s), null);
 
         case 'size-limit-exceeded':
