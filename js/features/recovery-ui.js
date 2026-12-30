@@ -960,7 +960,15 @@
 
             config() {
                 const cfg = drFormToConfig(this.form);
-                if (this.environ()) cfg.envFile = Secrets.envPath(cfg.repoId);
+                const environ = this.environ();
+                if (environ) cfg.envFile = Secrets.envPath(cfg.repoId);
+                // Credentials can name a file: a certificate, or the key of a service
+                // account. The rescue system needs that file as well.
+                (environ || []).forEach(function (e) {
+                    const m = /^(?:RESTIC_CACERT|GOOGLE_APPLICATION_CREDENTIALS)=(\/.*)$/.exec(e);
+                    const extra = cfg.extraCopyAsIs || [];
+                    if (m && extra.indexOf(m[1]) < 0) cfg.extraCopyAsIs = extra.concat([m[1]]);
+                });
                 return cfg;
             },
 

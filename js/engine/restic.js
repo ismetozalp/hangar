@@ -88,7 +88,7 @@
     // Only consulted for exit 1: restic collapses every backend failure into the
     // generic code, so the text is the only signal separating "disk full" and
     // "the NAS is unreachable" — two conditions with very different remediations.
-    const NO_SPACE_RE = /(no space left on device|disk quota exceeded|not enough (free )?space|ENOSPC|write: no space)/i;
+    const NO_SPACE_RE = /(no space left on device|insufficient storage|disk quota exceeded|not enough (free )?space|ENOSPC|write: no space)/i;
     const NETWORK_RE = /(connection refused|connection reset|network is unreachable|no such host|i\/o timeout|dial tcp|temporary failure in name resolution|tls handshake timeout|could not connect|ssh: connect to host|host is down|no route to host)/i;
 
     // ---------------------------------------------------------------- pure: parse

@@ -69,7 +69,8 @@ function rejectsWith(exitStatus, message) {
 const GOOD = {
     local: { id: 'local-disk', label: 'USB disk', path: '/srv/backups/hangar' },
     sftp: { id: 'nas', label: 'Office NAS', user: 'backup', host: 'nas.lan', path: '/vol/restic' },
-    rest: { id: 'rest', label: '', url: 'https://rest.example:8000/' },
+    rest: { id: 'rest', label: '', url: 'https://rest.example:8000/', restUser: 'me', restPassword: 'pw',
+        caCertFile: '/etc/hangar/repos/rest.pem' },
     s3: { id: 's3', label: '', endpoint: 's3.eu-central-1.amazonaws.com', bucket: 'hangar',
         prefix: 'hosts/db01', accessKeyId: 'AKIA', secretAccessKey: 'shhh' },
     b2: { id: 'b2', label: '', bucket: 'hangar', prefix: 'db01', accountId: 'aid', accountKey: 'akey' },
@@ -1989,7 +1990,9 @@ test('only a local repository offers a folder picker', () => {
 });
 
 test('no remote backend offers a local picker for any field', () => {
-    for (const kind of ['sftp', 'rest', 's3', 'b2', 'azure', 'gs', 'rclone']) {
+    // The certificate of a REST server is the one exception: it is a file here.
+    assert.deepEqual(Ui.fieldsFor('rest').filter((f) => f.browse).map((f) => f.name), ['caCertFile']);
+    for (const kind of ['sftp', 's3', 'b2', 'azure', 'gs', 'rclone']) {
         const browsable = Ui.fieldsFor(kind).filter((f) => f.browse).map((f) => f.name);
         assert.deepEqual(browsable, [], `${kind} offers a local picker for ${browsable.join(', ')}`);
     }
@@ -2189,4 +2192,13 @@ test('an unreadable cache is simply no cache, not a failed row', async () => {
     assert.equal(row.alert, null, 'a cache problem is never the repository\'s problem');
     assert.equal(row.stats.size, 4096);
     assert.equal(row.busy, '');
+});
+
+test('the upload limit and the check interval survive the form, as numbers', () => {
+    const repo = Object.assign({ id: 'nas', kind: 'sftp', host: 'nas', path: '/b' },
+        { uploadLimit: 512, checkEveryDays: 14 });
+    assert.deepEqual(Ui.formStateToRepo('sftp', Ui.repoToFormState(repo)), repo);
+    assert.match(Ui.validateForm('sftp', form('sftp', { uploadLimit: 'fast' })).join(' '), /upload limit/i);
+    // A folder on this machine has no link to spare.
+    assert.equal(Ui.formStateToRepo('local', form('local', { uploadLimit: '5' })).uploadLimit, undefined);
 });

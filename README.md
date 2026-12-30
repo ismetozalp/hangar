@@ -163,6 +163,22 @@ depends on how the provider authenticates.
 | **Sign-in** | Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex | Run one command on **your own computer**, paste the result back. |
 | **Manual** | Jottacloud | Hangar cannot automate it — it shows you what to run. |
 
+### A server of your own
+
+A **REST server** repository can have a **User name** and a **Sign-in password**, which
+reach restic in its environment and never on a command line, and a **Certificate
+file**, for a [rest-server](https://github.com/restic/rest-server) whose certificate
+no public authority signed.
+
+### Upload limit and regular check
+
+Both are per repository and off by default. The **upload limit** keeps a scheduled
+backup from filling a home connection. The **regular check** runs after a backup
+once it is due: restic reads a random 5% of the data back, and one random file of
+the new snapshot is restored into nothing and compared. A problem marks the job
+*Backed up, but the check failed*. A server that cannot be reached is not a
+problem with the data, so the check just stays due.
+
 ### Why sign-in needs a command on your own computer
 
 `rclone authorize` starts a local web server and asks the provider to redirect

@@ -211,6 +211,41 @@
 
                     <hr class="my-4">
 
+                    <div class="mb-3">
+                        <label class="form-label" for="hangar-repo-check-days">Regular check
+                            <span class="text-secondary small">(optional)</span></label>
+                        <div class="input-group" style="max-width: 16rem">
+                            <span class="input-group-text">every</span>
+                            <input id="hangar-repo-check-days" class="form-control"
+                                   type="number" min="1" max="3650" step="1" inputmode="numeric"
+                                   x-model="form.checkEveryDays"
+                                   aria-describedby="hangar-repo-check-days-help">
+                            <span class="input-group-text">days</span>
+                        </div>
+                        <div id="hangar-repo-check-days-help" class="form-text">
+                            After a scheduled backup, reads a random 5% of the data back and restores
+                            one random file as a test. A problem marks the job as failed.
+                        </div>
+                    </div>
+
+                    <!-- x-if and not x-show: a folder on this machine has no link to spare. -->
+                    <template x-if="kind !== 'local'">
+                        <div class="mb-4">
+                            <label class="form-label" for="hangar-repo-upload-limit">Upload limit
+                                <span class="text-secondary small">(optional)</span></label>
+                            <div class="input-group" style="max-width: 16rem">
+                                <input id="hangar-repo-upload-limit" class="form-control"
+                                       type="number" min="1" step="1" inputmode="numeric"
+                                       x-model="form.uploadLimit"
+                                       aria-describedby="hangar-repo-upload-limit-help">
+                                <span class="input-group-text">KiB/s</span>
+                            </div>
+                            <div id="hangar-repo-upload-limit-help" class="form-text">
+                                Scheduled backups send no faster than this. 1024 KiB/s is about 8 Mbit/s.
+                            </div>
+                        </div>
+                    </template>
+
                     <!-- Backend credentials live in the repository definition because
                          restic reads them from the environment (HangarRepos.envFor).
                          The file is root-only; the repository password is the one secret

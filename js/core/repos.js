@@ -62,6 +62,13 @@
     // deliberately absent: it belongs to core/secrets.js and never travels in an
     // environment block, which is world-readable via /proc for the same user.
     const ENV_FIELDS = {
+        // A REST server signs its users in, and a private one often has a
+        // certificate no public authority has signed. restic reads all three from
+        // its environment, so every command hangar builds gets them without a flag.
+        rest: {
+            restUser: 'RESTIC_REST_USERNAME', restPassword: 'RESTIC_REST_PASSWORD',
+            caCertFile: 'RESTIC_CACERT'
+        },
         s3: { accessKeyId: 'AWS_ACCESS_KEY_ID', secretAccessKey: 'AWS_SECRET_ACCESS_KEY' },
         b2: { accountId: 'B2_ACCOUNT_ID', accountKey: 'B2_ACCOUNT_KEY' },
         azure: { accountName: 'AZURE_ACCOUNT_NAME', accountKey: 'AZURE_ACCOUNT_KEY' },
@@ -326,8 +333,35 @@
             problems.push('The key file must be a plain absolute path.');
         if (kind === 'rest' && !blank(repo.url) && !/^https?:\/\//i.test(str(repo.url)))
             problems.push('REST repository URL must start with http:// or https://.');
+        if (kind === 'rest') {
+            // restic splits this value at commas, so a comma would name two files.
+            if (!blank(repo.caCertFile) && (!/^\/[^,]*$/.test(str(repo.caCertFile)) ||
+                hasTraversal(repo.caCertFile)))
+                problems.push('The certificate file must be a plain absolute path.');
+        }
+        if (!blank(repo.uploadLimit) && uploadLimit(repo) === null)
+            problems.push('The upload limit must be a whole number of KiB per second, 1 or more.');
+
+        if (!blank(repo.checkEveryDays) && checkInterval(repo) === null)
+            problems.push('The interval of the regular check must be a whole number of days, from 1 to 3650.');
 
         return problems;
+    }
+
+    // KiB per second, the unit of restic's --limit-upload. null when it is not set
+    // or cannot be read.
+    function uploadLimit(repo) {
+        const text = str(repo && repo.uploadLimit).trim();
+        const n = /^\d+$/.test(text) ? Number(text) : 0;
+        return Number.isSafeInteger(n) && n > 0 ? n : null;
+    }
+
+    // Days between two regular checks after a backup, or null for none. Mirrored by
+    // check_interval() in libexec/hangar-run.
+    function checkInterval(repo) {
+        const text = str(repo && repo.checkEveryDays).trim();
+        const n = /^\d+$/.test(text) ? Number(text) : 0;
+        return n > 0 && n <= 3650 ? n : null;
     }
 
     // Text, or a whole number typed without quotes; anything else is no credential.
@@ -456,7 +490,7 @@
 
     const HangarRepos = {
         KINDS, SCHEMES, REQUIRED,
-        buildUrl, parseUrl, validate, envFor, spawnEnv, ENV_FIELDS, describe,
+        buildUrl, parseUrl, validate, envFor, spawnEnv, ENV_FIELDS, describe, uploadLimit, checkInterval,
         parseRcloneRemotes, listRcloneRemotes
     };
     root.HangarRepos = HangarRepos;

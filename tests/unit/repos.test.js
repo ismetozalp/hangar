@@ -1460,3 +1460,23 @@ test('the module keeps cockpit behind a typeof guard', () => {
     // Only the spawn call itself, which sits behind the guard above it.
     bare.forEach((l) => assert.match(l, /cockpit\.spawn/, 'unguarded cockpit use: ' + l));
 });
+
+// ------------------------------------------------ a private REST server
+
+test('validate reports an unusable certificate file, limit and check interval', () => {
+    const rest = (o) => Repos.validate(Object.assign({ id: 'r', kind: 'rest', url: 'https://r:1/' }, o));
+    assert.deepEqual(rest({ caCertFile: '/etc/ca.pem', uploadLimit: 512, checkEveryDays: '14' }), []);
+    [{ caCertFile: 'ca.pem' }, { caCertFile: '/etc/a.pem,/etc/b.pem' }, { caCertFile: '/etc/../x' },
+        { uploadLimit: 'fast' }, { checkEveryDays: 0 }].forEach((bad) => {
+        assert.equal(rest(bad).length, 1, JSON.stringify(bad));
+    });
+});
+
+test('uploadLimit and checkInterval read whole numbers and nothing else', () => {
+    [[1, 1], ['256', 256], [' 8 ', 8], [0, null], [-1, null], ['1.5', null], ['1e3', null], ['', null], [null, null]]
+        .forEach(([v, want]) => {
+            assert.equal(Repos.uploadLimit({ uploadLimit: v }), want, JSON.stringify(v));
+            assert.equal(Repos.checkInterval({ checkEveryDays: v }), want, JSON.stringify(v));
+        });
+    assert.equal(Repos.checkInterval({ checkEveryDays: 3651 }), null);
+});

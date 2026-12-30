@@ -60,6 +60,12 @@
         user: { label: 'User', type: 'text', placeholder: 'backup',
             help: 'Optional. Left empty, restic uses root\'s SSH client configuration.' },
         url: { label: 'URL', type: 'text', placeholder: 'https://rest.example:8000/' },
+        restUser: { label: 'User name', type: 'text',
+            help: 'For a server that asks for a sign-in.' },
+        restPassword: { label: 'Sign-in password', type: 'password', secret: true,
+            help: 'The one of the server. The password that encrypts the repository is asked for separately.' },
+        caCertFile: { label: 'Certificate file', type: 'text', placeholder: '/etc/hangar/repos/nas.pem',
+            help: 'Only for a server with a certificate of its own: the file it can be checked against.' },
         endpoint: { label: 'Endpoint', type: 'text', placeholder: 's3.eu-central-1.amazonaws.com' },
         bucket: { label: 'Bucket', type: 'text', placeholder: 'hangar' },
         container: { label: 'Container', type: 'text', placeholder: 'hangar' },
@@ -83,7 +89,7 @@
     const ORDER = {
         local: ['path'],
         sftp: ['user', 'host', 'path'],
-        rest: ['url'],
+        rest: ['url', 'restUser', 'restPassword', 'caCertFile'],
         s3: ['endpoint', 'bucket', 'prefix', 'accessKeyId', 'secretAccessKey'],
         b2: ['bucket', 'prefix', 'accountId', 'accountKey'],
         azure: ['container', 'prefix', 'accountName', 'accountKey'],
@@ -93,6 +99,7 @@
 
     // Backends whose two credential fields are useless one without the other.
     const CREDENTIAL_PAIRS = {
+        rest: ['restUser', 'restPassword'],
         s3: ['accessKeyId', 'secretAccessKey'],
         b2: ['accountId', 'accountKey'],
         azure: ['accountName', 'accountKey']
@@ -186,7 +193,7 @@
     // kind: 'path' means a local directory for a local repository and a directory
     // on the far side of an SSH connection for an sftp one, and only the first can
     // be browsed from here.
-    const BROWSABLE = { local: { path: 'dir' } };
+    const BROWSABLE = { local: { path: 'dir' }, rest: { caCertFile: 'file' } };
 
     function fieldsFor(kind) {
         if (!isKind(kind)) return [];
@@ -220,6 +227,8 @@
         // Present on every backend, and empty by default: no size limit is the
         // default state and means hangar never deletes anything to save space.
         GUARD_FIELDS.forEach(function (n) { form[n] = ''; });
+        form.uploadLimit = '';
+        form.checkEveryDays = '';
         return form;
     }
 
@@ -257,6 +266,8 @@
         // x-model on a number produces a form that misbehaves in ways nobody can
         // see. It becomes a number again in formStateToRepo.
         GUARD_FIELDS.forEach(function (n) { form[n] = str(r[n]); });
+        form.uploadLimit = str(r.uploadLimit);
+        form.checkEveryDays = str(r.checkEveryDays);
         return form;
     }
 
@@ -291,6 +302,13 @@
         // number that protects their history when they put it back.
         const floor = floorValue(f.minSnapshots);
         if (floor !== null) repo.minSnapshots = floor;
+
+        // A number once it is one, and otherwise as typed for validate() to report.
+        // A folder on this machine is not reached over a network.
+        const rate = trimmed(f.uploadLimit);
+        if (rate !== '' && k !== 'local') repo.uploadLimit = Repos.uploadLimit(f) || rate;
+        const days = trimmed(f.checkEveryDays);
+        if (days !== '') repo.checkEveryDays = Repos.checkInterval(f) || days;
 
         return repo;
     }

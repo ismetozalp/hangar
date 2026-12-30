@@ -24,6 +24,7 @@
     const Repos = need('HangarRepos', '../core/repos.js');
     const Secrets = need('HangarSecrets', '../core/secrets.js');
     const Logbook = need('HangarLogbook', '../core/logbook.js');
+    const SizeGuard = need('HangarSizeGuard', '../core/sizeguard.js');
     const Restic = need('HangarRestic', '../engine/restic.js');
     // Only for what a cloud destination IS: which remote a repository writes
     // through, which provider that remote is, and whether that provider declares
@@ -379,6 +380,12 @@
         case 'ok':
             return out(STATUS.OK, 'Succeeded', okDetail(s), null);
 
+        case 'size-limit-exceeded':
+            // Amber: the snapshot exists. The runner says why it stopped deleting.
+            return out(STATUS.PARTIAL, 'Backed up, over the size limit',
+                'The snapshot was written. ' + (SizeGuard ? SizeGuard.describeOutcome(s.size_guard)
+                    : 'The repository is still over its size limit.'), 'retry');
+
         case 'partial':
             // restic exit 3: the snapshot WAS written. Amber, never red.
             return out(STATUS.PARTIAL, 'Completed with unreadable files',
@@ -394,6 +401,13 @@
             return out(STATUS.PARTIAL, 'Backed up, but incomplete',
                 'The snapshot was written, but the command after the backup reported a problem. ' +
                 'The journal of the job names it.', 'retry');
+
+        case 'check-failed':
+            // Red although the snapshot exists: what it was added to may be damaged,
+            // and that is worth more attention than a backup that failed once.
+            return out(STATUS.FAILED, 'Backed up, but the check failed',
+                'The snapshot was written, but the regular check could not read the repository ' +
+                'back. Run Check on the Repositories screen; the journal of the job has the details.', 'retry');
 
         case 'failed':
             if (s.kind === 'CANCELLED')
@@ -532,7 +546,8 @@
     // A run that WROTE something. 'prune-failed' is included deliberately: the
     // snapshot exists, so the destination accepted a write, which is exactly the
     // activity a provider's inactivity clock measures.
-    const WROTE = { ok: true, partial: true, 'prune-failed': true, 'hook-failed': true };
+    const WROTE = { ok: true, partial: true, 'prune-failed': true, 'hook-failed': true,
+        'check-failed': true, 'size-limit-exceeded': true };
 
     // The last run hangar can honestly call a success.
     //

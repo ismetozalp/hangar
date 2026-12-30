@@ -739,7 +739,10 @@ test('hangar-run agrees with js/engine/restic.js on which kind a run gets', () =
     const expiry = "couldn't fetch token - maybe it has expired?";
     const quota = '403: User Rate Limit Exceeded, userRateLimitExceeded';
     const pairs = [];
-    codes.forEach((c) => { pairs.push([c, expiry]); pairs.push([c, quota]); });
+    // What a full REST server and one that is switched off make restic say.
+    const full = 'unexpected HTTP response (507): 507 Insufficient Storage';
+    const offline = 'dial tcp 192.0.2.7:8000: connect: connection refused';
+    codes.forEach((c) => { [expiry, quota, full, offline].forEach((t) => pairs.push([c, t])); });
 
     const answers = pythonAnswers('classify_run', pairs);
     pairs.forEach(([code, text], i) => {

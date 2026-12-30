@@ -2672,3 +2672,28 @@ test('the automatic refresh stays out of the way of one already running', async 
     await c.sizesDone;
     assert.equal(reads, 2);
 });
+
+test('a backup that ends over its size limit is a warning that says why, not an unknown failure', () => {
+    const Jobs = require('../../js/features/jobs-ui.js');
+    const state = { status: 'size-limit-exceeded', kind: 'OK', finished: SEC(NOW),
+        size_guard: { action: 'floor-reached', reason: 'floor', remaining: 5e9 } };
+    const r = O.summarizeJob({}, state, null);
+    assert.equal(r.status, 'partial');
+    assert.match(r.detail, /snapshot was written.*still 4\.7 GiB over.*minimum/);
+    assert.doesNotMatch(r.label + r.detail, /Unrecognised|Failed/);
+    assert.equal(Jobs.lastResultLabel(state).tone, 'partial');
+    assert.notEqual(Jobs.lastResultLabel(state).text, state.status);
+    // An older record may not say why.
+    assert.match(O.summarizeJob({}, { status: 'size-limit-exceeded' }, null).detail, /snapshot was written/);
+});
+
+test('every result the runner can write has a sentence of its own on both screens', () => {
+    const Jobs = require('../../js/features/jobs-ui.js');
+    const runner = fs.readFileSync(path.join(__dirname, '..', '..', 'libexec', 'hangar-run'), 'utf8');
+    const written = [...runner.matchAll(/status(?:"\] = |=| = )"([a-z-]+)"/g)].map((m) => m[1]).concat('ok');
+    assert.ok(new Set(written).size >= 6, 'the results were not found in the runner: ' + written);
+    for (const status of new Set(written)) {
+        assert.doesNotMatch(O.summarizeJob({}, { status, kind: 'OK' }, null).detail, /Unrecognised/, status);
+        assert.notEqual(Jobs.lastResultLabel({ status, kind: 'OK' }).text, status);
+    }
+});
