@@ -168,6 +168,17 @@ test('summarizeJob: a good run next to another machine of the same name is amber
     assert.doesNotMatch(O.summarizeJob({}, { status: 'ok', same_name: 'debian' }, { service: { active: true } }).detail, /debian/);
 });
 
+test('summarizeJob: a command for the end that failed is not hidden by what went wrong before', () => {
+    const failed = O.summarizeJob({}, { status: 'failed', kind: 'NETWORK', always_failed: true }, null);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.detail, /could not be reached\. The command for the end failed as well/);
+    // "Cancelled" is grey and says that all is as the user wanted it.
+    const cancelled = O.summarizeJob({}, { status: 'failed', kind: 'CANCELLED', always_failed: true }, null);
+    assert.equal(cancelled.status, 'partial');
+    assert.match(cancelled.detail, /may still be stopped/);
+    assert.equal(O.summarizeJob({}, { status: 'failed', kind: 'CANCELLED' }, null).status, 'cancelled');
+});
+
 test('summarizeJob: a good run reports its duration', () => {
     const s = O.summarizeJob({ id: 'n' }, state({ data_added: undefined }), null);
     assert.equal(s.status, 'ok');

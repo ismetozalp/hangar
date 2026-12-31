@@ -435,6 +435,10 @@ test('renderService lets a failed cleanup fail the unit', () => {
 });
 
 // Type=oneshot inherits DefaultTimeoutStartSec, which would kill a long backup.
+test('renderService gives a stopped run the time to start things again', () => {
+    assert.ok(S.renderService(NIGHTLY).includes('\nTimeoutStopSec=15min\n'));
+});
+
 test('renderService defaults TimeoutStartSec to infinity', () => {
     assert.ok(S.renderService(NIGHTLY).includes('\nTimeoutStartSec=infinity\n'));
 });

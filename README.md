@@ -48,7 +48,8 @@ machine. One without the tag, from before Hangar set it, counts as the job's own
 machine, the paths and the other tags are exactly the same. If no other job on the machine
 uses the repository, one path in common is enough, so a job whose folders have changed
 still thins its older snapshots. If snapshots of another job have the same folders and
-tags, the older ones are kept, as the policy cannot be counted for them alone. Anything else is left for you to delete in the Logbook.
+tags, the older ones are kept, as the policy cannot be counted for them alone. Anything
+else is left for you to delete in the Logbook.
 A machine is known by its host name. If two with the same name have a job with the same id
 in one repository, each thins the other's snapshots, and Hangar warns about it until the
 other has not been seen for 35 days.

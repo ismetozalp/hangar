@@ -1569,6 +1569,11 @@ test('lastResultLabel warns about another machine of the same name', () => {
         { tone: 'partial', text: 'Backed up, but still over the size limit. Another machine has the same name' });
 });
 
+test('lastResultLabel says when the command for the end failed on top of the backup', () => {
+    assert.deepEqual(lastResultLabel({ status: 'failed', kind: 'CANCELLED', always_failed: true }),
+        { tone: 'failed', text: 'Failed — cancelled. The command for the end failed as well' });
+});
+
 test('lastResultLabel survives a state object built by a hostile writer', () => {
     assert.doesNotThrow(() => lastResultLabel({ status: 'failed', kind: Object.create(null) }));
     assert.equal(lastResultLabel({ status: 'failed', kind: Object.create(null) }).text, 'Failed');

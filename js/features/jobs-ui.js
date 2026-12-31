@@ -1010,6 +1010,8 @@
         // Added to any other problem, so that none of them hides it.
         if (isObj(state) && state.same_name && str(state.status) !== 'ok')
             label.text += '. Another machine has the same name';
+        if (isObj(state) && state.always_failed === true)
+            label.text += '. The command for the end failed as well';
         return label;
     }
 

@@ -2756,7 +2756,14 @@ def main(argv):
         record.update(status="hook-failed", hook="always", finished=time.time())
         write_state(run["job"], record)
         result = 4
-    if result not in (0, EXIT_CANCELLED) and len(argv) > 1 and ID_RE.match(argv[1]):
+    elif failed:
+        # Beside what went wrong before: what the pre hook stopped may still be down, and
+        # "failed" or "cancelled" alone does not say so.
+        record = read_previous(os.path.join(STATE_DIR, "%s.json" % run["job"]))
+        if record.get("started") == run["failure"]["started"]:
+            write_state(run["job"], dict(record, always_failed=True))
+    # A run that a person stopped is no news to them, unless this was left behind.
+    if (failed or result not in (0, EXIT_CANCELLED)) and len(argv) > 1 and ID_RE.match(argv[1]):
         try:
             notify_desktops(argv[1])
         except Interrupted:

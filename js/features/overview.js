@@ -353,6 +353,9 @@
         const s = obj(state);
 
         function out(status, label, detail, remediation) {
+            const left = s && s.always_failed === true && status !== STATUS.RUNNING ? 'The command for the end ' +
+                'failed as well, so what it starts again may still be stopped. The journal of the job ' +
+                'has the details.' : '';
             // Added to whatever else a run has to report: it must not wait for a run
             // without any other problem. A run that stored nothing has no such field.
             const twin = s && s.same_name && status !== STATUS.RUNNING ? 'Another machine called "' +
@@ -363,7 +366,7 @@
             return {
                 status: status,
                 label: label,
-                detail: [detail, twin].filter(Boolean).join(' '),
+                detail: [detail, left, twin].filter(Boolean).join(' '),
                 remediation: remediation || null,
                 nextRun: nextRun
             };
@@ -420,7 +423,9 @@
 
         case 'failed':
             if (s.kind === 'CANCELLED')
-                return out(STATUS.CANCELLED, 'Cancelled', KIND_DETAIL.CANCELLED, null);
+                return s.always_failed === true
+                    ? out(STATUS.PARTIAL, 'Cancelled, and the last command failed', KIND_DETAIL.CANCELLED, null)
+                    : out(STATUS.CANCELLED, 'Cancelled', KIND_DETAIL.CANCELLED, null);
             return out(STATUS.FAILED, 'Failed',
                 lookup(KIND_DETAIL, s.kind, KIND_DETAIL.UNKNOWN),
                 remediationForKind(s.kind) || 'retry');

@@ -1288,13 +1288,22 @@ test('a command for any case that fails is reported, and does not hide what went
     await withStubHost(HOOK_JOB({ always: 'exit 7' }), { restic: '#!/bin/sh\nexit 1\n' }, async (host) => {
         assert.equal(runToEnd(host).status, 2);
         assert.equal(host.state().status, 'failed');
+        assert.equal(host.state().always_failed, true);
+        assert.equal(host.state().exit_code, 1, 'the rest of the record is still there');
     });
+    const pre = 'echo "restic is not reached" >> "$HANGAR_TEST_CMD_LOG"; exec sleep 60';
+    for (const always of ['exit 7', 'true'])
+        await withStubHost(HOOK_JOB({ pre, always }), { restic: RESTIC_STUB_OK }, async (host) => {
+            assert.equal((await runAndSignal(host, 'SIGTERM')).code, 130);
+            assert.equal(host.state().kind, 'CANCELLED');
+            assert.equal(host.state().always_failed, always === 'true' ? undefined : true);
+        });
 });
 
 test('a job that failed is said on the desktops, unless that is switched off', { skip: process.getuid() < 1000 }, async () => {
     const runuser = '#!/bin/sh\necho "$*" >> "$HANGAR_CONF_DIR/messages"\n';
     const failing = '#!/bin/sh\nexit 1\n';
-    const said = (restic, settings) => withStubHost(PLAIN_JOB, { restic, runuser }, async (host) => {
+    const said = (restic, settings, job = PLAIN_JOB) => withStubHost(job, { restic, runuser }, async (host) => {
         const desk = path.join(host.dir, 'user');
         for (const uid of [process.getuid(), 42]) {     // 42 is an account of the system
             fs.mkdirSync(path.join(desk, String(uid)), { recursive: true });
@@ -1312,6 +1321,7 @@ test('a job that failed is said on the desktops, unless that is switched off', {
     assert.deepEqual(await said(failing, { notifyOnFailure: false }), []);
     assert.deepEqual(await said(RESTIC_STUB_OK), []);
     assert.deepEqual(await said('#!/bin/sh\nexit 130\n'), [], 'stopped by a person');
+    assert.equal((await said('#!/bin/sh\nexit 130\n', null, HOOK_JOB({ always: 'exit 7' }))).length, 1, 'something may still be stopped');
 });
 
 // ---- what counts as complete, and as stopped ------------------------------
