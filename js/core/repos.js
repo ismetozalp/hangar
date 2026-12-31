@@ -436,6 +436,14 @@
         return where === 'Unknown repository.' ? where : where + guardSentence(repo);
     }
 
+    // An address for the screen. A password in it stays where it was typed.
+    function shownAddress(address) {
+        const text = str(address);
+        const m = ADDRESS_RE.exec(text);
+        // What cannot be parsed can have its password anywhere before the last @.
+        return m ? m[1] + m[4] : text.replace(/^([^/]*:\/\/).*@/, '$1');
+    }
+
     function locate(repo) {
         const kind = str(repo.kind);
         const at = str(repo.prefix) === '' ? '' : ' under ' + str(repo.prefix);
@@ -446,9 +454,9 @@
             return 'SFTP at ' + (blank(repo.user) ? '' : str(repo.user) + '@') + str(repo.host) +
                 ':' + str(repo.path) + '.';
         case 'rest':
-            return 'REST server at ' + str(repo.url) + '.';
+            return 'REST server at ' + shownAddress(repo.url) + '.';
         case 's3':
-            return 'S3 bucket ' + str(repo.bucket) + ' on ' + str(repo.endpoint) + at + '.';
+            return 'S3 bucket ' + str(repo.bucket) + ' on ' + shownAddress(repo.endpoint) + at + '.';
         case 'b2':
             return 'Backblaze B2 bucket ' + str(repo.bucket) + at + '.';
         case 'azure':

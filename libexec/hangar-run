@@ -15,7 +15,7 @@
 #   2  backup failed
 #   6  retention/prune failed after a successful backup. It was 3 once, and units that an
 #      earlier version wrote call a 3 a success, so it stayed unseen
-#   4  a hook failed
+#   4  a hook failed. The hook for any case only counts when nothing else went wrong
 #   5  the regular check after a successful backup found a problem
 # 130  the run was stopped by a signal
 #
@@ -34,6 +34,7 @@ import hashlib
 import json
 import math
 import os
+import pwd
 import random
 import re
 import signal
@@ -2252,7 +2253,15 @@ def forget_unmarked(unmarked, own, env, repo_id, snapshots):
         log("warning", "could not apply the retention policy to older snapshots",
             exit_code=code, error=last_line(err))
         return 0, ""
-    gone = [s["id"] for g in groups if isinstance(g, dict) for s in g.get("remove") or [] if s.get("id") in ours]
+    # `--tag a,b` also chooses what has more tags than that, such as the snapshots of
+    # another job. They would take the places the policy has for ours, and ours would go.
+    # So a group restic did not count over our own snapshots alone is left as it is.
+    counted = [g for g in groups if isinstance(g, dict) and all(
+        s.get("id") in ours or is_marked(s, own) for s in (g.get("keep") or []) + (g.get("remove") or []))]
+    if len(counted) < len(groups):
+        log("info", "older snapshots of this job share their tags and folders with others, "
+            "so they are kept", groups=len(groups) - len(counted))
+    gone = [s["id"] for g in counted for s in g.get("remove") or [] if s.get("id") in ours]
     if not gone:
         return 0, ""
     log("info", "applying the retention policy to older snapshots of this job", removing=len(gone))
@@ -2319,33 +2328,37 @@ def check_interval(repo):
 
 
 def sample_file(argv, env):
-    """One random file of a snapshot as (path, size), or None when it has none.
+    """Return (exit code, one random file of a snapshot as (path, size), stderr).
+
+    The file is None when the snapshot has none. That is no problem, and a snapshot that
+    cannot be listed is one.
 
     Reservoir sampling over the stream: a snapshot can hold millions of files, and
     every one of them has the same chance without the list being kept.
     """
     chosen, seen = None, 0
-    proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True)
-    try:
-        for line in proc.stdout:
-            try:
-                node = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(node, dict) or node.get("type") != "file":
-                continue
-            size, path = node.get("size"), node.get("path")
-            if not is_number(size) or not 0 < size <= SAMPLE_MAX_BYTES or not isinstance(path, str):
-                continue
-            seen += 1
-            if random.randrange(seen) == 0:
-                chosen = (path, size)
-        proc.wait()
-    except BaseException:
-        stop_restic(proc)
-        raise
-    return chosen if proc.returncode == 0 else None
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr:
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True)
+        try:
+            for line in proc.stdout:
+                try:
+                    node = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(node, dict) or node.get("type") != "file":
+                    continue
+                size, path = node.get("size"), node.get("path")
+                if not is_number(size) or not 0 < size <= SAMPLE_MAX_BYTES or not isinstance(path, str):
+                    continue
+                seen += 1
+                if random.randrange(seen) == 0:
+                    chosen = (path, size)
+            proc.wait()
+        except BaseException:
+            stop_restic(proc)
+            raise
+        stderr.seek(0)
+        return proc.returncode, chosen, stderr.read()
 
 
 def restore_sample(argv, env):
@@ -2430,8 +2443,16 @@ def run_regular_check(plan, env, repo_id, snapshot):
     if code != 0:
         record["error"] = "restic check found a problem (exit %d)" % code
     elif snapshot:
-        sample = sample_file(plan["ls"] + [snapshot], env)
-        if sample:
+        code, sample, stderr = sample_file(plan["ls"] + [snapshot], env)
+        if code == EXIT_CANCELLED:
+            raise Interrupted(None)
+        why = check_postponed(code, stderr)
+        if why and stays_due(why):
+            return known_problem
+        if code != 0:
+            record.update(ok=False, error="listing the new snapshot failed")
+            log("error", "listing the new snapshot failed", exit_code=code, error=last_line(stderr))
+        elif sample:
             code, count, stderr = restore_sample(plan["dump"] + [snapshot, sample[0]], env)
             if code == EXIT_CANCELLED:
                 raise Interrupted(None)
@@ -2552,8 +2573,8 @@ def run_size_guard(guard, env, own, repo_id=None):
                     snapshot=short, size=format_size(current), limit=guard["limit"],
                     over=format_size(outcome["remaining"]), pass_number=iterations + 1)
 
-                code, _summary, _errors, _stderr = stream_restic(
-                    guard["forget"] + [snapshot["id"]], env, "size guard forget")
+                code, _summary, _errors, _stderr = forget_with_lock_retry(
+                    guard["forget"] + [snapshot["id"]], env, repo_id)
                 iterations += 1
                 if code != 0:
                     outcome = guard_stop(
@@ -2668,9 +2689,83 @@ def write_state(job_id, record):
         log("warning", "could not write state file", error=str(e))
 
 
+def run_last_hook(run):
+    """Run the hook for any case; return whether it failed.
+
+    It starts again what the pre hook has stopped, so it also runs when that hook, the
+    backup or the operator ended the run.
+    """
+    command = run.pop("always", None)
+    if not command:
+        return False
+    try:
+        try:
+            run_hook("always", command, dict(os.environ))
+        except Interrupted:
+            # Once more, as run_post_steps does. A second signal ends the process.
+            run_hook("always", command, dict(os.environ))
+    except (HookFailed, Interrupted, OSError, ValueError) as e:
+        log("error", "the command for any case failed", error=str(e))
+        return True
+    return False
+
+
+RUN_USER_DIR = os.environ.get("HANGAR_RUN_USER_DIR", "/run/user")
+
+
+def notify_desktops(job_id):
+    """Say on the desktop of everyone who is logged in here that a job needs a look."""
+    if os.geteuid() != 0 and "HANGAR_RUN_USER_DIR" not in os.environ:
+        return
+    if read_previous(os.path.join(CONF_DIR, "config.json")).get("notifyOnFailure", True) is not True:
+        return
+    try:
+        uids = [int(d) for d in os.listdir(RUN_USER_DIR) if d.isdigit()]
+    except OSError:
+        return
+    for uid in uids:
+        bus = os.path.join(RUN_USER_DIR, str(uid), "bus")
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            continue
+        # Below 1000 are accounts of the system, such as the one of a login screen.
+        if uid < 1000 or not os.path.exists(bus):
+            continue
+        # The user's own program on the user's own bus: nothing of it runs as root.
+        code, _out, err = run_capture(["runuser", "-u", user, "--", "env", "DBUS_SESSION_BUS_ADDRESS=unix:path=" + bus,
+                                       "notify-send", "--app-name=Hangar", "--urgency=critical",
+                                       "The backup job %s needs a look" % job_id,
+                                       "Open Hangar in Cockpit to see what happened."])
+        if code != 0:
+            log("info", "no message on this desktop", user=user, error=last_line(err))
+
+
 def main(argv):
-    """Run the job and turn a hook failure or a signal into a recorded result."""
+    """Run the job, then what has to happen however it ended."""
     run = {}
+    result = 1
+    try:
+        result = run_and_record(argv, run)
+    except SystemExit as e:
+        result = e.code
+    finally:
+        failed = run_last_hook(run)
+    if failed and result == 0:
+        record = run["record"]
+        record.update(status="hook-failed", hook="always", finished=time.time())
+        write_state(run["job"], record)
+        result = 4
+    if result not in (0, EXIT_CANCELLED) and len(argv) > 1 and ID_RE.match(argv[1]):
+        try:
+            notify_desktops(argv[1])
+        except Interrupted:
+            pass            # the run is over and recorded
+    return result
+
+
+def run_and_record(argv, run):
+    """Run the job and turn a hook failure or a signal into a recorded result."""
     try:
         return run_job(argv, run)
     except SourceFailed as e:
@@ -2760,6 +2855,7 @@ def run_job(argv, run):
     # Before the pre hook: a dump can take long, and a run stopped then must be
     # recorded as stopped.
     install_signal_handlers()
+    run["always"] = hooks.get("always")
     run_hook("pre", hooks.get("pre"), hook_env)
 
     # try/finally, not sequence: whether the pre steps fail, the backup fails or

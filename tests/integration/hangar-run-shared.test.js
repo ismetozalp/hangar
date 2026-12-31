@@ -190,3 +190,19 @@ test('the warning outlives a failed run and the evidence, and ends when the othe
     r.env.RESTIC_HOST = 'renamed';
     assert.deepEqual(on('a'), ['ok', false]);
 }));
+
+test('older snapshots are not thinned by counting those of another job', { skip }, () => shared((r) => {
+    r.restic('init');
+    const home = { tags: ['home'], retention: { last: 3 } };
+    r.job('nightly', home);
+    for (const n of [1, 2, 3, 4]) r.old('old ' + n, '--tag', 'home', r.at('a'));
+    // Another job with the same folder and the same tag of the user, and newer snapshots.
+    for (const n of [1, 2, 3]) r.old('other job ' + n, '--tag', 'home', '--tag', 'hangar-job=other', r.at('a'));
+    const before = r.left();
+    assert.match(r.run('nightly').stderr, /share their tags and folders with others/);
+    assert.deepEqual(r.left(), before.concat('nightly').sort());
+    // Without the others the policy applies: the new ones and the newest old one.
+    r.restic('forget', '--tag', 'hangar-job=other', '--unsafe-allow-remove-all');
+    r.run('nightly');
+    assert.deepEqual(r.left(), ['nightly', 'nightly', 'old 4']);
+}));

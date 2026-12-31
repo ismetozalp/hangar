@@ -240,7 +240,13 @@
         listRepos:  function () { return listIds(CONF_DIR + '/repos'); },
         listJobs:   function () { return listIds(CONF_DIR + '/jobs'); },
         readRepo:   function (id) { return readJson(repoPath(id)); },
-        writeRepo:  function (r) { return writeJson(repoPath(r.id), r); },
+        // It can hold the keys to the storage. The folder is closed as well, and stays
+        // the only protection if this fails.
+        writeRepo:  async function (r) {
+            await writeJson(repoPath(r.id), r);
+            await Promise.resolve(cockpit.spawn(['chmod', '0600', repoPath(r.id)], { superuser: 'require', err: 'message' }))
+                .catch(function () { return null; });
+        },
         readJob:    function (id) { return readJson(jobPath(id)); },
         writeJob:   function (j) { return writeJson(jobPath(j.id), j); },
         readState:  function (id) { return readJson(statePath(id), null); },

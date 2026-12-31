@@ -336,6 +336,7 @@
             calendar: '',
             preHook: '',
             postHook: '',
+            alwaysHook: '',
             enabled: true,
             timeoutSec: null,
             // Carried through untouched so saving never silently drops something
@@ -567,7 +568,7 @@
     // than one exclude file, as only the first would be used here.
     function runsInBrowser(job) {
         const hooks = (job && isObj(job.hooks)) ? job.hooks : {};
-        return objectSources(job).every(isFilesystem) && !hooks.pre && !hooks.post &&
+        return objectSources(job).every(isFilesystem) && !hooks.pre && !hooks.post && !hooks.always &&
             mergeFilesystemSources(job).excludeFile.length <= 1;
     }
 
@@ -608,10 +609,12 @@
 
         const pre = str(f.preHook).trim();
         const post = str(f.postHook).trim();
-        if (pre || post) {
+        const always = str(f.alwaysHook).trim();
+        if (pre || post || always) {
             job.hooks = {};
             if (pre) job.hooks.pre = pre;
             if (post) job.hooks.post = post;
+            if (always) job.hooks.always = always;
         }
 
         const timeout = num(f.timeoutSec);
@@ -687,6 +690,7 @@
         const hooks = isObj(j.hooks) ? j.hooks : {};
         f.preHook = str(hooks.pre);
         f.postHook = str(hooks.post);
+        f.alwaysHook = str(hooks.always);
 
         const timeout = num(j.timeoutSec);
         f.timeoutSec = timeout;
@@ -838,7 +842,7 @@
 
         // Hooks are shell by design, so only a NUL byte is rejected — it cannot
         // survive execve, and would truncate the command silently.
-        [['preHook', 'pre-backup'], ['postHook', 'post-backup']].forEach((pair) => {
+        [['preHook', 'pre-backup'], ['postHook', 'post-backup'], ['alwaysHook', 'last']].forEach((pair) => {
             if (str(f[pair[0]]).indexOf('\u0000') >= 0)
                 out.push(problem('error', 'hook-nul', pair[0],
                     'The ' + pair[1] + ' hook contains a NUL byte.'));

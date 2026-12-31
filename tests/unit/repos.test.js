@@ -516,6 +516,13 @@ test('describe mentions the prefix when there is one', () => {
     assert.equal(Repos.describe({ kind: 'gs', bucket: 'g1' }), 'Google Cloud Storage bucket g1.');
 });
 
+test('describe never shows a password from an address', () => {
+    for (const url of ['https://me:s3cret@host:8000/x', 'https://me:s3%20cret@host/x', 'https://me:s3cret?/#@host/x', 'HTTPS://me:s3cret@host/a@b'])
+        assert.doesNotMatch(Repos.describe({ kind: 'rest', url }), /s3|cret|me/i, url);
+    assert.doesNotMatch(Repos.describe({ kind: 's3', endpoint: 'https://k:s3cret@host', bucket: 'b' }), /cret/);
+    assert.match(Repos.describe({ kind: 'rest', url: 'https://host:8000/a@b' }), /https:\/\/host:8000\/a@b\./);
+});
+
 test('describe never throws on garbage', () => {
     assert.equal(Repos.describe(null), 'Unknown repository.');
     assert.equal(Repos.describe({}), 'Unknown repository.');

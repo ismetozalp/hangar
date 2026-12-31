@@ -1250,6 +1250,70 @@ test('a run stopped during its pre hook is recorded as cancelled', async () => {
     });
 });
 
+const LAST = 'echo last >> "$HANGAR_TEST_CMD_LOG"';
+
+test('the command for any case runs however the job ended, and only once', async () => {
+    const failing = '#!/bin/sh\necho restic >> "$HANGAR_TEST_CMD_LOG"\nexit 1\n';
+    const ok = `#!/bin/sh\necho restic >> "$HANGAR_TEST_CMD_LOG"\necho '{"message_type":"summary","snapshot_id":"new"}'\n`;
+    const post = 'echo post >> "$HANGAR_TEST_CMD_LOG"';
+    for (const [hooks, restic, status, commands, state] of [
+        [{ post }, ok, 0, ['restic', 'post', 'last'], 'ok'],
+        [{ post }, failing, 2, ['restic', 'last'], 'failed'],
+        [{ pre: 'exit 7' }, ok, 4, ['last'], 'failed'],
+        [{ post: 'exit 7' }, ok, 4, ['restic', 'last'], 'hook-failed']]) {
+        await withStubHost(HOOK_JOB({ ...hooks, always: LAST }), { restic }, async (host) => {
+            assert.equal(runToEnd(host).status, status);
+            assert.deepEqual(host.commands(), commands);
+            assert.equal(host.state().status, state);
+        });
+    }
+});
+
+test('the command for any case also runs when the job is stopped', async () => {
+    const pre = 'echo "restic is not reached" >> "$HANGAR_TEST_CMD_LOG"; exec sleep 60';
+    await withStubHost(HOOK_JOB({ pre, always: LAST }), { restic: RESTIC_STUB_OK }, async (host) => {
+        assert.equal((await runAndSignal(host, 'SIGTERM')).code, 130);
+        assert.deepEqual(host.commands(), ['restic is not reached', 'last']);
+        assert.equal(host.state().kind, 'CANCELLED');
+    });
+});
+
+test('a command for any case that fails is reported, and does not hide what went wrong before', async () => {
+    await withStubHost(HOOK_JOB({ always: 'exit 7' }), { restic: RESTIC_STUB_OK }, async (host) => {
+        assert.equal(runToEnd(host).status, 4);
+        assert.equal(host.state().status, 'hook-failed');
+        assert.equal(host.state().hook, 'always');
+        assert.equal(host.state().snapshot, 'deadbeef');
+    });
+    await withStubHost(HOOK_JOB({ always: 'exit 7' }), { restic: '#!/bin/sh\nexit 1\n' }, async (host) => {
+        assert.equal(runToEnd(host).status, 2);
+        assert.equal(host.state().status, 'failed');
+    });
+});
+
+test('a job that failed is said on the desktops, unless that is switched off', { skip: process.getuid() < 1000 }, async () => {
+    const runuser = '#!/bin/sh\necho "$*" >> "$HANGAR_CONF_DIR/messages"\n';
+    const failing = '#!/bin/sh\nexit 1\n';
+    const said = (restic, settings) => withStubHost(PLAIN_JOB, { restic, runuser }, async (host) => {
+        const desk = path.join(host.dir, 'user');
+        for (const uid of [process.getuid(), 42]) {     // 42 is an account of the system
+            fs.mkdirSync(path.join(desk, String(uid)), { recursive: true });
+            fs.writeFileSync(path.join(desk, String(uid), 'bus'), '');
+        }
+        host.env.HANGAR_RUN_USER_DIR = desk;
+        if (settings) fs.writeFileSync(path.join(host.dir, 'config.json'), JSON.stringify(settings));
+        runToEnd(host);
+        const file = path.join(host.dir, 'messages');
+        return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n') : [];
+    });
+    const messages = await said(failing);
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], new RegExp('^-u ' + os.userInfo().username + ' -- env DBUS_SESSION_BUS_ADDRESS=unix:path=\\S+/bus notify-send .*vols needs a look'));
+    assert.deepEqual(await said(failing, { notifyOnFailure: false }), []);
+    assert.deepEqual(await said(RESTIC_STUB_OK), []);
+    assert.deepEqual(await said('#!/bin/sh\nexit 130\n'), [], 'stopped by a person');
+});
+
 // ---- what counts as complete, and as stopped ------------------------------
 
 const RETENTION_JOB = Object.assign({ retention: { daily: 7 } }, PLAIN_JOB);
@@ -1399,18 +1463,19 @@ test('a retention setting that is not understood is refused, not passed over', (
 // ---------------------------------------------------------- the regular check
 
 // Runs a job once for each answer of `restic check`, and returns [exit, status, checked].
-async function checks(answers, id = 'vols') {
+async function checks(answers, id = 'vols', ls = '') {
     const job = { id, repo: 'main', sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
     const stub = `#!/bin/sh
 case " $* " in
 *" check "*) echo x >> "$HANGAR_CONF_DIR/checked"; cat "$HANGAR_CONF_DIR/answer" >&2; test ! -s "$HANGAR_CONF_DIR/answer"; exit;;
-*" ls "*) exit 0;;
+*" ls "*) cat "$HANGAR_CONF_DIR/ls" >&2; test ! -s "$HANGAR_CONF_DIR/ls"; exit;;
 esac
 echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
 `;
     return withStubHost(job, { restic: stub }, async (host) => {
         fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'),
             JSON.stringify(Object.assign({}, LOCAL_REPO, { checkEveryDays: 30 })));
+        fs.writeFileSync(path.join(host.dir, 'ls'), ls);
         const count = path.join(host.dir, 'checked');
         fs.writeFileSync(count, '');
         return answers.map((answer) => {
@@ -1451,4 +1516,9 @@ test('a problem that was found stands until a check succeeds', async () => {
 
 test('a job can have the name of the file a check is recorded in', async () => {
     assert.deepEqual(await checks(['', ''], 'check-main'), [[0, 'ok', true], [0, 'ok', false]]);
+});
+
+test('a snapshot that cannot be listed is not a check that has passed', async () => {
+    assert.deepEqual(await checks(['', ''], 'vols', 'Fatal: tree 1234 not found\n'), [[5, 'check-failed', true], [5, 'check-failed', true]]);
+    assert.deepEqual(await checks(['', ''], 'vols', 'dial tcp: i/o timeout\n'), [[0, 'ok', true], [0, 'ok', true]]);
 });
